@@ -24,6 +24,14 @@ export interface FamilyMember3D {
   routeHistory?: [number, number][];
   isSOS?: boolean;
   sosTriggeredAt?: string;
+  isAtHome?: boolean;
+  atHomeSinceMs?: number | null;
+  statusKind?: string;
+  statusLabel?: string;
+  statusSubLabel?: string;
+  badgeKind?: string;
+  badgeColor?: string;
+  statusIcon?: string;
 }
 
 export interface FamilyMap3DHandle {
@@ -43,7 +51,9 @@ export interface FamilyMap3DHandle {
 }
 
 import type { NavigationRoute } from '../services/RoutingService';
-export type { NavigationRoute };
+import type { FamilyHomeMarker } from '../services/HomeService';
+import type { SavedPlace } from '../services/PlaceService';
+export type { NavigationRoute, FamilyHomeMarker, SavedPlace };
 export * from '../services/WeatherService';
 export { WindParticleOverlay } from './WindParticleOverlay';
 import { WeatherHUD, type WeatherDisplayMode } from './WeatherHUD';
@@ -51,6 +61,11 @@ export { WeatherHUD, type WeatherDisplayMode };
 
 export interface FamilyMap3DProps {
   members: FamilyMember3D[];
+  familyHomes?: FamilyHomeMarker[];
+  onPressHome?: (home: FamilyHomeMarker) => void;
+  savedPlaces?: SavedPlace[];
+  onPressPlace?: (place: SavedPlace) => void;
+  onCameraCenterChange?: (lat: number, lng: number) => void;
   selectedMemberId?: string | null;
   onSelectMember?: (member: FamilyMember3D | null) => void;
   onCancelFocus?: () => void;

@@ -4,6 +4,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { getTrackingStatus } from '../utils/tracking';
 import { fetchAndCacheSafetyPOIs, INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
 import type { FamilyMember3D, FamilyMap3DHandle, FamilyMap3DProps } from './FamilyMap3D';
+import { formatAtHomeDuration } from '../services/HomeService';
+import { MapLayerPickerModal, type MapLayerMode } from './MapLayerPickerModal';
 import { WindParticleOverlay } from './WindParticleOverlay';
 import { WeatherHUD, type WeatherDisplayMode } from './WeatherHUD';
 import {
@@ -39,6 +41,15 @@ const SAFETY_ICONS = {
   fire_station: require('../../assets/icons/fire-pin.png'),
   evacuation: require('../../assets/icons/evacuation-pin.png'),
 };
+
+const SATELLITE_TILE_URLS = [
+  'https://mt0.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+  'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+  'https://mt2.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+  'https://mt3.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+];
+const AUTO_SATELLITE_ON_ZOOM = 17.4;
+const AUTO_SATELLITE_OFF_ZOOM = 17.0;
 
 export const OPENFREEMAP_STYLES = {
   liberty: 'https://tiles.openfreemap.org/styles/liberty',
@@ -97,6 +108,7 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
           id="safety-poi-halo"
           type="circle"
           source="safety-pois-source"
+          beforeId="family-homes-layer"
           filter={['!', ['has', 'point_count']]}
           paint={{
             'circle-radius': 16,
@@ -118,11 +130,13 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
           id="safety-poi-symbols"
           type="symbol"
           source="safety-pois-source"
+          beforeId="family-homes-layer"
           filter={['!', ['has', 'point_count']]}
           layout={{
             'icon-image': ['get', 'category'],
             'icon-size': 0.5,
             'icon-allow-overlap': true,
+            'icon-ignore-placement': true,
             'icon-pitch-alignment': 'viewport',
             'text-field': ['get', 'name'],
             'text-font': ['Noto Sans Regular'],
@@ -141,6 +155,7 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
           id="safety-poi-clusters"
           type="circle"
           source="safety-pois-source"
+          beforeId="family-homes-layer"
           filter={['has', 'point_count']}
           paint={{
             'circle-color': '#0D1F4E',
@@ -161,11 +176,14 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
           id="safety-poi-cluster-count"
           type="symbol"
           source="safety-pois-source"
+          beforeId="family-homes-layer"
           filter={['has', 'point_count']}
           layout={{
             'text-field': '{point_count_abbreviated}',
             'text-font': ['Noto Sans Bold'],
             'text-size': 11,
+            'text-allow-overlap': true,
+            'text-ignore-placement': true,
           }}
           paint={{
             'text-color': '#FFFFFF',
@@ -210,10 +228,25 @@ interface MarkerBitmapNative {
     batteryPct: number | null;
     batteryColor: string;
     isCharging: boolean;
+    atHome: boolean;
+    badgeKind?: string;
+    badgeColor?: string;
   }) => Promise<{ iconId: string; uri: string; scale: number; hasAvatar: boolean; inStyle?: boolean }>;
   renderCompassBeam: (
     colorHex: string
   ) => Promise<{ iconId: string; uri: string; scale: number; inStyle?: boolean }>;
+  renderHomePin: (params: {
+    homeId: string;
+    label: string;
+    isSelf: boolean;
+    accentColor: string;
+  }) => Promise<{ iconId: string; uri: string; scale: number; inStyle?: boolean }>;
+  renderPlacePin?: (params: {
+    placeId: string;
+    category: string;
+    label: string;
+    accentColor: string;
+  }) => Promise<{ iconId: string; uri: string; scale: number; inStyle?: boolean }>;
   syncCachedIcons: (iconIds: string[]) => Promise<number>;
 }
 
@@ -406,14 +439,24 @@ const MemberCalloutAnnotation: React.FC<{
   member: FamilyMember3D;
   lngLat: [number, number];
   spec: ReturnType<typeof getMemberVisualSpec>;
+  nowMs: number;
   onPress: () => void;
   Annotation: any;
   isViewAnnotation: boolean;
   styleLoadedTick: number;
-}> = ({ member, lngLat, spec, onPress, Annotation, isViewAnnotation, styleLoadedTick }) => {
+}> = ({ member, lngLat, spec, nowMs, onPress, Annotation, isViewAnnotation, styleLoadedTick }) => {
   const annotationRef = useRef<any>(null);
   const [hasLayout, setHasLayout] = useState(false);
-  const { isSOS, isSelf, isTarget, markerColor, effectiveMarkerColor, batteryPct, isCharging, batteryHealthStr, status } = spec;
+  const [layoutSig, setLayoutSig] = useState('');
+  const { isSOS, isSelf, isTarget, isSelected, markerColor, effectiveMarkerColor, batteryPct, isCharging, batteryHealthStr, status } = spec;
+  const isExpanded = isSelected || isSOS;
+  const atHomeLabel =
+    member.isAtHome && !isSOS
+      ? formatAtHomeDuration(member.atHomeSinceMs ?? nowMs, nowMs)
+      : null;
+  const displayStatusLabel = member.statusLabel || atHomeLabel;
+  const statusAccent = member.badgeColor || (member.isAtHome ? '#4F46E5' : markerColor);
+  const statusIonicon = member.statusIcon || (member.isAtHome ? 'home' : 'checkmark-circle');
 
   useEffect(() => {
     if (!isViewAnnotation || !hasLayout || styleLoadedTick === 0) return;
@@ -430,10 +473,16 @@ const MemberCalloutAnnotation: React.FC<{
   }, [
     isViewAnnotation,
     hasLayout,
+    layoutSig,
     styleLoadedTick,
+    isExpanded,
     isSOS,
     isSelf,
     isTarget,
+    displayStatusLabel,
+    statusAccent,
+    statusIonicon,
+    member.statusSubLabel,
     member.name,
     member.speed,
     member.accuracy,
@@ -457,34 +506,58 @@ const MemberCalloutAnnotation: React.FC<{
         style={styles.markerContainer}
         onLayout={(e) => {
           const { width, height } = e.nativeEvent.layout;
-          if (width > 0 && height > 0 && !hasLayout) {
-            setHasLayout(true);
+          if (width > 0 && height > 0) {
+            if (!hasLayout) setHasLayout(true);
+            const sig = `${Math.round(width)}x${Math.round(height)}`;
+            if (sig !== layoutSig) setLayoutSig(sig);
           }
         }}
       >
-        <View
-          style={[
-            styles.infoBadge,
-            styles.infoBadgeSelected,
-            { borderLeftColor: isSOS ? '#DC2626' : markerColor, borderLeftWidth: 3.5 },
-          ]}
-        >
-          <View style={styles.markerTitleRow}>
-            <View style={[styles.markerTitleDot, { backgroundColor: effectiveMarkerColor }]} />
-            <Text style={[styles.memberName, isSOS && { color: '#DC2626', fontWeight: '800' }]} numberOfLines={1}>
-              {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
+        {isExpanded ? (
+          <View
+            style={[
+              styles.infoBadge,
+              styles.infoBadgeSelected,
+              { borderLeftColor: isSOS ? '#DC2626' : markerColor, borderLeftWidth: 3.5 },
+            ]}
+          >
+            <View style={styles.markerTitleRow}>
+              <View style={[styles.markerTitleDot, { backgroundColor: effectiveMarkerColor }]} />
+              <Text style={[styles.memberName, isSOS && { color: '#DC2626', fontWeight: '800' }]} numberOfLines={1}>
+                {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
+              </Text>
+            </View>
+            {displayStatusLabel && !isSOS && (
+              <View style={[styles.atHomeExpandedPill, { backgroundColor: `${statusAccent}16`, borderColor: `${statusAccent}44` }]}>
+                <View style={[styles.atHomeMiniIcon, { backgroundColor: statusAccent }]}>
+                  <Ionicons name={statusIonicon as any} size={9.5} color="#FFFFFF" />
+                </View>
+                <Text style={[styles.atHomeExpandedText, { color: statusAccent }]} numberOfLines={1}>
+                  {displayStatusLabel}
+                  {member.statusSubLabel ? ` • ${member.statusSubLabel}` : ''}
+                </Text>
+              </View>
+            )}
+            <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
+              {isSOS
+                ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
+                : isSelf
+                ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                : status.isActive
+                  ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                  : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
             </Text>
           </View>
-          <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
-            {isSOS
-              ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-              : isSelf
-              ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-              : status.isActive
-                ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
-          </Text>
-        </View>
+        ) : (
+          <View style={[styles.atHomeBubble, { borderColor: `${statusAccent}66` }]}>
+            <View style={[styles.atHomeMiniIcon, { backgroundColor: statusAccent }]}>
+              <Ionicons name={statusIonicon as any} size={10} color="#FFFFFF" />
+            </View>
+            <Text style={[styles.atHomeBubbleText, { color: '#0F172A' }]} numberOfLines={1}>
+              {displayStatusLabel}
+            </Text>
+          </View>
+        )}
         <View
           style={[
             styles.nameBoxPointer,
@@ -500,6 +573,11 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
   (
     {
       members,
+      familyHomes = [],
+      onPressHome,
+      savedPlaces = [],
+      onPressPlace,
+      onCameraCenterChange,
       selectedMemberId: propSelectedId,
       onSelectMember,
       onCancelFocus,
@@ -524,7 +602,10 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const isMountedRef = useRef(true);
 
     const [is3DMode, setIs3DMode] = useState<boolean>(true);
-    const [selectedTheme, setSelectedTheme] = useState<'liberty' | 'bright' | 'dark'>('liberty');
+    const [mapMode, setMapMode] = useState<MapLayerMode>('auto');
+    const [showLayerMenu, setShowLayerMenu] = useState<boolean>(false);
+    const [isAutoSatellite, setIsAutoSatellite] = useState<boolean>(false);
+    const [nowMs, setNowMs] = useState<number>(() => Date.now());
     const [mapBearing, setMapBearing] = useState<number>(0);
     const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
 
@@ -544,10 +625,14 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
       readyIcons: Record<string, true>;
       pinIconByMember: Record<string, string>;
       compassIconByColor: Record<string, string>;
+      homeIconByUser: Record<string, string>;
+      placeIconById: Record<string, string>;
     }>({
       readyIcons: {},
       pinIconByMember: {},
       compassIconByColor: {},
+      homeIconByUser: {},
+      placeIconById: {},
     });
     const [retryEpoch, setRetryEpoch] = useState<number>(0);
 
@@ -557,8 +642,18 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const hasInitialPinRef = useRef<Record<string, boolean>>({});
     const knownIconsRef = useRef<Set<string>>(new Set());
     const requestedCompassRef = useRef<Set<string>>(new Set());
+    const homeSigRef = useRef<Record<string, string>>({});
+    const placeSigRef = useRef<Record<string, string>>({});
     const avatarRetryCountRef = useRef<Record<string, number>>({});
     const retryTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+    useEffect(() => {
+      const hasHomeMember = members.some((m) => m.isAtHome);
+      if (!hasHomeMember) return;
+      setNowMs(Date.now());
+      const interval = setInterval(() => setNowMs(Date.now()), 30_000);
+      return () => clearInterval(interval);
+    }, [members]);
 
     useEffect(() => {
       isMountedRef.current = true;
@@ -664,6 +759,10 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
 
       for (const member of members) {
         const spec = getMemberVisualSpec(member, activeSelectedId, navigationRoute);
+        const resolvedBadgeKind =
+          member.badgeKind || (spec.isSOS ? 'sos' : member.isAtHome ? 'home' : spec.status.isActive ? 'active' : 'offline');
+        const resolvedBadgeColor =
+          member.badgeColor || (spec.isSOS ? '#DC2626' : member.isAtHome ? '#4F46E5' : spec.status.isActive ? '#16A34A' : '#64748B');
         const fullSig = [
           member.avatarUrl ?? '',
           spec.initials,
@@ -675,6 +774,9 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           spec.batteryPct ?? -1,
           spec.batteryColor,
           spec.isCharging,
+          Boolean(member.isAtHome),
+          resolvedBadgeKind,
+          resolvedBadgeColor,
           retryEpoch,
         ].join('|');
 
@@ -699,6 +801,9 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               batteryPct: spec.batteryPct,
               batteryColor: spec.batteryColor,
               isCharging: spec.isCharging,
+              atHome: Boolean(member.isAtHome),
+              badgeKind: resolvedBadgeKind,
+              badgeColor: resolvedBadgeColor,
             })
               .then((res) => {
                 if (!isMountedRef.current) return;
@@ -727,6 +832,9 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             batteryPct: spec.batteryPct,
             batteryColor: spec.batteryColor,
             isCharging: spec.isCharging,
+            atHome: Boolean(member.isAtHome),
+            badgeKind: resolvedBadgeKind,
+            badgeColor: resolvedBadgeColor,
           })
             .then((res) => {
               if (!isMountedRef.current) return;
@@ -781,6 +889,74 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         }
       }
     }, [members, activeSelectedId, navigationRoute, retryEpoch]);
+
+    // Pre-render shared family Home pins for all members in the circle
+    useEffect(() => {
+      if (!NativeMarkerBitmap?.renderHomePin || familyHomes.length === 0) return;
+
+      for (const home of familyHomes) {
+        if (!isValidCoord(home.longitude, home.latitude)) continue;
+        const accentColor = home.color || (home.isSelf ? '#4F46E5' : '#0D9488');
+        const sig = `${home.userId}|${home.label}|${Boolean(home.isSelf)}|${accentColor}`;
+        if (homeSigRef.current[home.userId] === sig) continue;
+        homeSigRef.current[home.userId] = sig;
+
+        NativeMarkerBitmap.renderHomePin({
+          homeId: home.userId,
+          label: home.label,
+          isSelf: Boolean(home.isSelf),
+          accentColor,
+        })
+          .then((res) => {
+            if (!isMountedRef.current) return;
+            knownIconsRef.current.add(res.iconId);
+            setMarkerSprites((prev) => ({
+              ...prev,
+              readyIcons: { ...prev.readyIcons, [res.iconId]: true },
+              homeIconByUser: { ...prev.homeIconByUser, [home.userId]: res.iconId },
+            }));
+          })
+          .catch(() => {
+            if (homeSigRef.current[home.userId] === sig) {
+              delete homeSigRef.current[home.userId];
+            }
+          });
+      }
+    }, [familyHomes]);
+
+    // Pre-render native sprites for user Saved Places (school, work, hospital, custom, etc.)
+    useEffect(() => {
+      if (!NativeMarkerBitmap?.renderPlacePin || savedPlaces.length === 0) return;
+
+      for (const place of savedPlaces) {
+        if (!isValidCoord(place.longitude, place.latitude)) continue;
+        const accentColor = place.color || '#7C3AED';
+        const sig = `${place.id}|${place.category}|${place.label}|${accentColor}`;
+        if (placeSigRef.current[place.id] === sig) continue;
+        placeSigRef.current[place.id] = sig;
+
+        NativeMarkerBitmap.renderPlacePin({
+          placeId: place.id,
+          category: place.category,
+          label: place.label,
+          accentColor,
+        })
+          .then((res) => {
+            if (!isMountedRef.current) return;
+            knownIconsRef.current.add(res.iconId);
+            setMarkerSprites((prev) => ({
+              ...prev,
+              readyIcons: { ...prev.readyIcons, [res.iconId]: true },
+              placeIconById: { ...prev.placeIconById, [place.id]: res.iconId },
+            }));
+          })
+          .catch(() => {
+            if (placeSigRef.current[place.id] === sig) {
+              delete placeSigRef.current[place.id];
+            }
+          });
+      }
+    }, [savedPlaces]);
 
     const sosAreaGeoJSON = useMemo(() => {
       const features: GeoJSON.Feature[] = [];
@@ -876,6 +1052,80 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
       }
       return { type: 'FeatureCollection' as const, features };
     }, [displayedMembers, activeSelectedId, navigationRoute, markerSprites.pinIconByMember, markerSprites.readyIcons, styleLoadedTick, smoothCoords]);
+
+    const familyHomeZonesGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      for (const h of familyHomes) {
+        if (!isValidCoord(h.longitude, h.latitude)) continue;
+        features.push({
+          type: 'Feature',
+          id: `home-zone-${h.userId}`,
+          properties: {
+            color: h.color || (h.isSelf ? '#4F46E5' : '#0D9488'),
+          },
+          geometry: createGeodesicCirclePolygon(h.longitude, h.latitude, h.radiusMeters ?? 85),
+        });
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [familyHomes]);
+
+    const familyHomePinsGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      if (styleLoadedTick === 0) return { type: 'FeatureCollection' as const, features };
+      for (const h of familyHomes) {
+        if (!isValidCoord(h.longitude, h.latitude)) continue;
+        const homeIcon = markerSprites.homeIconByUser[h.userId];
+        if (!homeIcon || !markerSprites.readyIcons[homeIcon]) continue;
+        features.push({
+          type: 'Feature',
+          id: `home-pin-${h.userId}`,
+          properties: {
+            userId: h.userId,
+            homeIcon,
+            sortKey: h.isSelf ? 90 : 80,
+          },
+          geometry: { type: 'Point', coordinates: [h.longitude, h.latitude] },
+        });
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [familyHomes, markerSprites.homeIconByUser, markerSprites.readyIcons, styleLoadedTick]);
+
+    const savedPlaceZonesGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      for (const p of savedPlaces) {
+        if (!isValidCoord(p.longitude, p.latitude)) continue;
+        features.push({
+          type: 'Feature',
+          id: `place-zone-${p.id}`,
+          properties: {
+            color: p.color || '#7C3AED',
+          },
+          geometry: createGeodesicCirclePolygon(p.longitude, p.latitude, p.radiusMeters ?? 85),
+        });
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [savedPlaces]);
+
+    const savedPlacePinsGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      if (styleLoadedTick === 0) return { type: 'FeatureCollection' as const, features };
+      for (const p of savedPlaces) {
+        if (!isValidCoord(p.longitude, p.latitude)) continue;
+        const placeIcon = markerSprites.placeIconById[p.id];
+        if (!placeIcon || !markerSprites.readyIcons[placeIcon]) continue;
+        features.push({
+          type: 'Feature',
+          id: `place-pin-${p.id}`,
+          properties: {
+            placeId: p.id,
+            placeIcon,
+            sortKey: 85,
+          },
+          geometry: { type: 'Point', coordinates: [p.longitude, p.latitude] },
+        });
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [savedPlaces, markerSprites.placeIconById, markerSprites.readyIcons, styleLoadedTick]);
 
     const routeGeoJSON = useMemo(() => {
       return {
@@ -1006,11 +1256,28 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
       });
     };
 
+    const isSatelliteActive =
+      mapMode === 'satellite' || (mapMode === 'auto' && isAutoSatellite);
+    const baseVectorStyleUrl = OPENFREEMAP_STYLES.liberty;
+
+    const handleZoomChangeEvent = (e: any) => {
+      const z =
+        e?.nativeEvent?.zoom ??
+        e?.properties?.zoomLevel ??
+        e?.nativeEvent?.properties?.zoomLevel;
+      if (typeof z !== 'number' || !Number.isFinite(z)) return;
+      setIsAutoSatellite((prev) => {
+        if (!prev && z >= AUTO_SATELLITE_ON_ZOOM) return true;
+        if (prev && z < AUTO_SATELLITE_OFF_ZOOM) return false;
+        return prev;
+      });
+    };
+
     return (
       <View style={styles.container} onTouchStart={() => onMapInteraction?.()}>
         <Map
           style={styles.map}
-          mapStyle={OPENFREEMAP_STYLES[selectedTheme]}
+          mapStyle={baseVectorStyleUrl}
           onPress={handleMapPress}
           onDidFinishLoadingStyle={() => {
             const ids = Array.from(knownIconsRef.current);
@@ -1030,6 +1297,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           }}
           onRegionIsChanging={(e: any) => {
             if (e.nativeEvent?.userInteraction) onMapInteraction?.();
+            handleZoomChangeEvent(e);
             const heading = e.properties?.heading ?? e.nativeEvent?.properties?.heading ?? e.nativeEvent?.bearing;
             if (
               typeof heading === 'number' &&
@@ -1042,6 +1310,19 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           }}
           onRegionDidChange={(e: any) => {
             setIsCameraMoving(false);
+            handleZoomChangeEvent(e);
+            const rawCenter =
+              e?.nativeEvent?.center ??
+              e?.properties?.center ??
+              e?.nativeEvent?.properties?.center ??
+              e?.geometry?.coordinates;
+            if (
+              Array.isArray(rawCenter) &&
+              rawCenter.length >= 2 &&
+              isValidCoord(rawCenter[0], rawCenter[1])
+            ) {
+              onCameraCenterChange?.(rawCenter[1], rawCenter[0]);
+            }
             const heading = e.properties?.heading ?? e.nativeEvent?.properties?.heading ?? e.nativeEvent?.bearing;
             if (typeof heading === 'number' && Number.isFinite(heading)) {
               lastEmittedBearingRef.current = heading;
@@ -1058,6 +1339,30 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               bearing: -17.6,
             }}
           />
+
+          {/* Auto-Satellite Imagery on High Zoom (Life360-style) or Manual Satellite Theme */}
+          {styleLoadedTick > 0 && RasterSource && (
+            <RasterSource
+              id="esri-satellite-source"
+              tiles={SATELLITE_TILE_URLS}
+              tileSize={256}
+              maxzoom={20}
+              attribution="Satellite Imagery"
+            >
+              <Layer
+                id="esri-satellite-layer"
+                type="raster"
+                beforeId="3d-buildings-extrusion"
+                layout={{
+                  visibility: isSatelliteActive ? 'visible' : 'none',
+                }}
+                paint={{
+                  'raster-opacity': 1,
+                  'raster-fade-duration': 180,
+                }}
+              />
+            </RasterSource>
+          )}
 
           {styleLoadedTick > 0 &&
             isWeatherVisible &&
@@ -1091,17 +1396,20 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               source-layer="building"
               minzoom={15}
               filter={['!=', ['get', 'hide_3d'], true]}
+              layout={{
+                visibility: isSatelliteActive ? 'none' : 'visible',
+              }}
               paint={{
                 'fill-extrusion-color': [
                   'interpolate',
                   ['linear'],
                   ['get', 'render_height'],
                   0,
-                  selectedTheme === 'dark' ? '#1E293B' : '#E2E8F0',
+                  '#E2E8F0',
                   100,
-                  selectedTheme === 'dark' ? '#334155' : '#CBD5E1',
+                  '#CBD5E1',
                   250,
-                  selectedTheme === 'dark' ? '#475569' : '#94A3B8',
+                  '#94A3B8',
                 ],
                 'fill-extrusion-height': [
                   'interpolate',
@@ -1121,7 +1429,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
                   15.5,
                   ['get', 'render_min_height'],
                 ],
-                'fill-extrusion-opacity': 0.85,
+                'fill-extrusion-opacity': isSatelliteActive ? 0.35 : 0.85,
                 'fill-extrusion-vertical-gradient': true,
               }}
             />
@@ -1220,11 +1528,132 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             />
           </GeoJSONSource>
 
+          <GeoJSONSource id="family-home-zones" data={familyHomeZonesGeoJSON}>
+            <Layer
+              id="family-home-zones-fill"
+              type="fill"
+              source="family-home-zones"
+              paint={{ 'fill-color': ['get', 'color'], 'fill-opacity': 0.12 }}
+            />
+            <Layer
+              id="family-home-zones-stroke"
+              type="line"
+              source="family-home-zones"
+              paint={{ 'line-color': ['get', 'color'], 'line-width': 1.8, 'line-opacity': 0.55 }}
+            />
+          </GeoJSONSource>
+
+          <GeoJSONSource id="saved-place-zones" data={savedPlaceZonesGeoJSON}>
+            <Layer
+              id="saved-place-zones-fill"
+              type="fill"
+              source="saved-place-zones"
+              paint={{ 'fill-color': ['get', 'color'], 'fill-opacity': 0.12 }}
+            />
+            <Layer
+              id="saved-place-zones-stroke"
+              type="line"
+              source="saved-place-zones"
+              paint={{ 'line-color': ['get', 'color'], 'line-width': 1.8, 'line-opacity': 0.55 }}
+            />
+          </GeoJSONSource>
+
+          <GeoJSONSource
+            id="family-homes-source"
+            data={familyHomePinsGeoJSON}
+            hitbox={{ top: 20, right: 20, bottom: 20, left: 20 }}
+            onPress={(event: any) => {
+              event?.stopPropagation?.();
+              const features = event?.nativeEvent?.features ?? event?.features;
+              const userId = features?.[0]?.properties?.userId;
+              if (!userId) return;
+              const tappedHome = familyHomes.find((h) => h.userId === userId);
+              if (!tappedHome) return;
+              cameraRef.current?.flyTo({
+                center: [tappedHome.longitude, tappedHome.latitude],
+                zoom: 18,
+                pitch: is3DMode ? 55 : 0,
+                bearing: -17.6,
+                duration: 900,
+              });
+              if (onPressHome) {
+                onPressHome(tappedHome);
+              } else {
+                Alert.alert(
+                  `🏠 ${tappedHome.label}`,
+                  tappedHome.address || `${tappedHome.latitude.toFixed(5)}, ${tappedHome.longitude.toFixed(5)}`
+                );
+              }
+            }}
+          >
+            <Layer
+              id="family-homes-layer"
+              type="symbol"
+              source="family-homes-source"
+              beforeId="family-compass-layer"
+              layout={{
+                'icon-image': ['get', 'homeIcon'],
+                'icon-anchor': 'bottom',
+                'icon-rotation-alignment': 'viewport',
+                'icon-pitch-alignment': 'viewport',
+                'icon-allow-overlap': true,
+                'icon-ignore-placement': true,
+                'symbol-sort-key': ['get', 'sortKey'],
+              }}
+            />
+          </GeoJSONSource>
+
+          <GeoJSONSource
+            id="saved-places-source"
+            data={savedPlacePinsGeoJSON}
+            hitbox={{ top: 20, right: 20, bottom: 20, left: 20 }}
+            onPress={(event: any) => {
+              event?.stopPropagation?.();
+              const features = event?.nativeEvent?.features ?? event?.features;
+              const placeId = features?.[0]?.properties?.placeId;
+              if (!placeId) return;
+              const tappedPlace = savedPlaces.find((p) => p.id === placeId);
+              if (!tappedPlace) return;
+              cameraRef.current?.flyTo({
+                center: [tappedPlace.longitude, tappedPlace.latitude],
+                zoom: 18,
+                pitch: is3DMode ? 55 : 0,
+                bearing: -17.6,
+                duration: 900,
+              });
+              if (onPressPlace) {
+                onPressPlace(tappedPlace);
+              } else {
+                Alert.alert(
+                  tappedPlace.label,
+                  tappedPlace.address || `${tappedPlace.latitude.toFixed(5)}, ${tappedPlace.longitude.toFixed(5)}`
+                );
+              }
+            }}
+          >
+            <Layer
+              id="saved-places-layer"
+              type="symbol"
+              source="saved-places-source"
+              beforeId="family-compass-layer"
+              layout={{
+                'icon-image': ['get', 'placeIcon'],
+                'icon-anchor': 'bottom',
+                'icon-rotation-alignment': 'viewport',
+                'icon-pitch-alignment': 'viewport',
+                'icon-allow-overlap': true,
+                'icon-ignore-placement': true,
+                'symbol-sort-key': ['get', 'sortKey'],
+              }}
+            />
+          </GeoJSONSource>
+
           <GeoJSONSource id="family-compass-source" data={memberCompassGeoJSON}>
             <Layer
               id="family-compass-layer"
               type="symbol"
               source="family-compass-source"
+              beforeId="family-pins-layer"
               layout={{
                 'icon-image': ['get', 'compassIcon'],
                 'icon-rotate': ['get', 'heading'],
@@ -1262,6 +1691,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
                 'icon-pitch-alignment': 'viewport',
                 'icon-allow-overlap': true,
                 'icon-ignore-placement': true,
+                'symbol-z-order': 'source',
                 'symbol-sort-key': ['get', 'sortKey'],
               }}
             />
@@ -1270,7 +1700,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           {styleLoadedTick > 0 &&
             displayedMembers.map((member) => {
               const spec = getMemberVisualSpec(member, activeSelectedId, navigationRoute);
-              if (!spec.isSelected && !spec.isSOS) return null;
+              if (!spec.isSelected && !spec.isSOS && !member.isAtHome && !member.statusLabel) return null;
               const coord = smoothCoords[member.id] ?? [member.longitude, member.latitude];
               if (!isValidCoord(coord[0], coord[1])) return null;
               return (
@@ -1279,6 +1709,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
                   member={member}
                   lngLat={coord}
                   spec={spec}
+                  nowMs={nowMs}
                   onPress={() => handleFocusOnMember(member)}
                   Annotation={AnnotationComponent}
                   isViewAnnotation={isUsingViewAnnotation}
@@ -1310,15 +1741,25 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={styles.controlButton}
+            style={[
+              styles.controlButton,
+              styles.layerControlButton,
+              (showLayerMenu || isSatelliteActive) && styles.controlButtonActive,
+            ]}
             onPress={() => {
               onMapInteraction?.();
-              setSelectedTheme((prev) =>
-                prev === 'liberty' ? 'dark' : prev === 'dark' ? 'bright' : 'liberty'
-              );
+              setShowLayerMenu(true);
             }}
+            activeOpacity={0.85}
           >
-            <Text style={styles.controlText}>{selectedTheme.toUpperCase()}</Text>
+            <Ionicons
+              name="layers"
+              size={18}
+              color={isSatelliteActive ? '#38BDF8' : '#FFFFFF'}
+            />
+            <Text style={[styles.layerControlTag, isSatelliteActive && { color: '#38BDF8' }]}>
+              {mapMode === 'auto' ? 'AUTO' : mapMode === 'satellite' ? 'SAT' : 'STREET'}
+            </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -1384,6 +1825,14 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             ))}
           </View>
         )}
+
+        <MapLayerPickerModal
+          visible={showLayerMenu}
+          selectedMode={mapMode}
+          isAutoSatelliteActive={isAutoSatellite}
+          onSelectMode={(mode) => setMapMode(mode)}
+          onClose={() => setShowLayerMenu(false)}
+        />
       </View>
     );
   }
@@ -1434,16 +1883,82 @@ const styles = StyleSheet.create({
   },
   markerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   markerTitleDot: { width: 6.5, height: 6.5, borderRadius: 3.25 },
-  memberName: { color: '#0F172A', fontSize: 12, fontWeight: '800', letterSpacing: 0.1 },
-  metaText: { color: '#64748B', fontSize: 10, fontWeight: '600', marginTop: 1.5 },
+  memberName: { color: '#0F172A', fontSize: 12.5, fontWeight: '800', letterSpacing: 0.1 },
+  metaText: { color: '#64748B', fontSize: 10, fontWeight: '600', marginTop: 2 },
+  atHomeExpandedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#EEF2FF',
+    borderRadius: 9,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    marginTop: 4,
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+  },
+  atHomeExpandedText: {
+    color: '#312E81',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  atHomeBubble: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 10,
+    paddingVertical: 5.5,
+    borderRadius: 15,
+    marginBottom: 2,
+    borderWidth: 1.5,
+    borderColor: '#C7D2FE',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.18,
+    shadowRadius: 8,
+    elevation: 7,
+  },
+  atHomeMiniIcon: {
+    width: 17,
+    height: 17,
+    borderRadius: 8.5,
+    backgroundColor: '#4F46E5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  atHomeBubbleText: {
+    color: '#312E81',
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.1,
+  },
   controlsPanel: { position: 'absolute', top: 54, right: 16, gap: 10 },
   controlButton: {
-    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    backgroundColor: 'rgba(15, 23, 42, 0.88)',
     paddingVertical: 10,
     paddingHorizontal: 12,
-    borderRadius: 10,
+    borderRadius: 14,
     alignItems: 'center',
-    minWidth: 52,
+    minWidth: 54,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.28,
+    shadowRadius: 6,
+    elevation: 6,
+  },
+  layerControlButton: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    gap: 2,
+  },
+  layerControlTag: {
+    color: '#E2E8F0',
+    fontSize: 8.5,
+    fontWeight: '800',
+    letterSpacing: 0.5,
   },
   controlButtonActive: {
     backgroundColor: 'rgba(15, 23, 42, 0.95)',

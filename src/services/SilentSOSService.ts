@@ -5,7 +5,13 @@ import { supabase } from '../lib/supabase';
 import { getDeviceBatteryLevel } from './batteryService';
 import { sendEmergencyPushNotification } from './EmergencyNotificationService';
 import { sendEmergencySMSToFamily } from './EmergencySMSService';
-import { queueSOSEvent, getLastKnownLocation, saveLastKnownLocation } from '../utils/cache';
+import {
+  queueSOSEvent,
+  getSOSQueue,
+  removeQueuedSOSEventsForUser,
+  getLastKnownLocation,
+  saveLastKnownLocation,
+} from '../utils/cache';
 
 export type CovertTriggerSource = 'calculator' | 'weather' | 'volume' | 'crash' | 'manual';
 
@@ -41,9 +47,12 @@ export const DEFAULT_COVERT_SETTINGS: CovertSettings = {
 
 const STORAGE_KEY_SETTINGS = '@abucay_covert_sos_settings';
 const STORAGE_KEY_ACTIVE_SOS = '@abucay_active_silent_sos_status';
+const STORAGE_KEY_LAST_RESOLVED_AT = '@abucay_own_sos_last_resolved_at';
 const CACHED_PROFILE_KEY = '@abucay_cached_user_profile';
 const CACHED_FAMILY_KEY = '@abucay_cached_family_members';
 const BACKGROUND_USER_ID_KEY = 'ABUCAY_BACKGROUND_USER_ID';
+const OWN_SOS_CHANGED_EVENT = 'onOwnSOSChanged';
+const ACTIVE_SOS_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const COOLDOWN_MS = 10_000; // 10-second cooldown lock to prevent accidental double-firing
 
 let isDispatching = false;
@@ -241,11 +250,153 @@ export async function getActiveSilentSOSStatus(): Promise<ActiveSilentSOSStatus 
   return null;
 }
 
+export async function getLastOwnSOSResolvedAt(): Promise<number> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEY_LAST_RESOLVED_AT);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Records that the current user activated an emergency SOS (manual, tracker, crash, or covert)
+ * so Home and Tracker immediately prompt them to confirm when they are safe & okay.
+ */
+export async function recordOwnActiveSOS(
+  userId: string,
+  details: {
+    source: CovertTriggerSource;
+    triggeredAt?: string;
+    lat?: number;
+    lng?: number;
+  }
+): Promise<ActiveSilentSOSStatus> {
+  const status: ActiveSilentSOSStatus = {
+    active: true,
+    source: details.source,
+    triggeredAt: details.triggeredAt || new Date().toISOString(),
+    lat: typeof details.lat === 'number' && Number.isFinite(details.lat) ? details.lat : 0,
+    lng: typeof details.lng === 'number' && Number.isFinite(details.lng) ? details.lng : 0,
+  };
+  await AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SOS, JSON.stringify(status)).catch(() => {});
+  DeviceEventEmitter.emit(OWN_SOS_CHANGED_EVENT, { active: true, userId, status });
+  return status;
+}
+
+/**
+ * Returns the active SOS state triggered by the given user (checking both local cache/queue and Supabase).
+ */
+export async function getOwnActiveSOSStatus(
+  userId?: string | null
+): Promise<ActiveSilentSOSStatus | null> {
+  let resolvedUserId = userId ?? null;
+  if (!resolvedUserId) {
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    resolvedUserId = sessionData?.session?.user?.id ?? null;
+  }
+  if (!resolvedUserId) return null;
+
+  const now = Date.now();
+  const lastResolvedAt = await getLastOwnSOSResolvedAt();
+  const localCached = await getActiveSilentSOSStatus();
+  const validLocal =
+    localCached &&
+    now - new Date(localCached.triggeredAt || 0).getTime() <= ACTIVE_SOS_MAX_AGE_MS &&
+    new Date(localCached.triggeredAt || 0).getTime() > lastResolvedAt
+      ? localCached
+      : null;
+
+  // Check offline SOS queue for this user
+  let queuedOwn: any = null;
+  try {
+    const queue = await getSOSQueue();
+    queuedOwn = queue.find(
+      (evt: any) =>
+        evt?.user_id === resolvedUserId &&
+        evt?.status === 'active' &&
+        new Date(evt?.triggered_at || 0).getTime() > lastResolvedAt &&
+        now - new Date(evt?.triggered_at || 0).getTime() <= ACTIVE_SOS_MAX_AGE_MS
+    );
+  } catch {}
+
+  const dbRes = await withTimeout(
+    Promise.resolve(
+      supabase
+        .from('sos_events')
+        .select('id, user_id, lat, lng, triggered_at, status')
+        .eq('user_id', resolvedUserId)
+        .eq('status', 'active')
+        .order('triggered_at', { ascending: false })
+        .limit(3)
+    ),
+    2500,
+    { data: null, error: { message: 'timeout' } } as any
+  );
+
+  if (!dbRes?.error && Array.isArray(dbRes?.data)) {
+    const validServerRow = dbRes.data.find((evt: any) => {
+      const triggeredMs = evt?.triggered_at ? new Date(evt.triggered_at).getTime() : 0;
+      return (
+        Number.isFinite(triggeredMs) &&
+        now - triggeredMs <= ACTIVE_SOS_MAX_AGE_MS &&
+        triggeredMs > lastResolvedAt
+      );
+    });
+
+    if (validServerRow) {
+      const synced: ActiveSilentSOSStatus = {
+        active: true,
+        source: validLocal?.source ?? 'manual',
+        triggeredAt: validServerRow.triggered_at || new Date().toISOString(),
+        lat: typeof validServerRow.lat === 'number' ? validServerRow.lat : validLocal?.lat ?? 0,
+        lng: typeof validServerRow.lng === 'number' ? validServerRow.lng : validLocal?.lng ?? 0,
+      };
+      AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SOS, JSON.stringify(synced)).catch(() => {});
+      return synced;
+    }
+
+    // Server cleanly says no active SOS row: keep only if queued offline or freshly recorded (< 15s)
+    if (queuedOwn) {
+      return {
+        active: true,
+        source: validLocal?.source ?? 'manual',
+        triggeredAt: queuedOwn.triggered_at || new Date().toISOString(),
+        lat: queuedOwn.lat || 0,
+        lng: queuedOwn.lng || 0,
+      };
+    }
+
+    if (validLocal) {
+      const ageMs = now - new Date(validLocal.triggeredAt || 0).getTime();
+      if (ageMs < 15_000) {
+        return validLocal;
+      }
+      // Server was resolved (e.g. from another session): clean up stale local flag
+      AsyncStorage.removeItem(STORAGE_KEY_ACTIVE_SOS).catch(() => {});
+    }
+    return null;
+  }
+
+  if (validLocal) return validLocal;
+  if (queuedOwn) {
+    return {
+      active: true,
+      source: 'manual',
+      triggeredAt: queuedOwn.triggered_at || new Date().toISOString(),
+      lat: queuedOwn.lat || 0,
+      lng: queuedOwn.lng || 0,
+    };
+  }
+  return null;
+}
+
 /**
  * Helper to fetch all paired family user IDs (both direct and reciprocal links),
  * falling back to locally cached family members when offline.
  */
-async function getPairedFamilyUserIds(userId: string): Promise<string[]> {
+export async function getPairedFamilyUserIds(userId: string): Promise<string[]> {
   const idSet = new Set<string>();
 
   // 1. Seed from local cache instantly (works offline & in locked background)
@@ -454,6 +605,7 @@ export async function triggerSilentSOS(
     };
     await AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SOS, JSON.stringify(activeStatus)).catch(() => {});
     DeviceEventEmitter.emit('onSilentSOSDispatched', activeStatus);
+    DeviceEventEmitter.emit(OWN_SOS_CHANGED_EVENT, { active: true, userId: user.id, status: activeStatus });
 
     // 5. Record active SOS event, update live coords, broadcast Realtime, send Push & send Silent SMS in parallel
     const sosRow = {
@@ -637,20 +789,37 @@ export async function triggerSilentSOS(
 }
 
 /**
- * Resolves active silent SOS and sends an All-Clear notification to family members.
+ * Resolves active SOS for the current user (manual, tracker, crash, or covert),
+ * clears red danger areas & "IN DANGER" badges on all devices, and sends All-Clear notifications.
  */
-export async function resolveSilentSOS(): Promise<boolean> {
+export async function resolveOwnActiveSOS(options?: {
+  userId?: string | null;
+  senderName?: string | null;
+  lat?: number | null;
+  lng?: number | null;
+}): Promise<boolean> {
   try {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     await AsyncStorage.removeItem(STORAGE_KEY_ACTIVE_SOS).catch(() => {});
+    await AsyncStorage.setItem(STORAGE_KEY_LAST_RESOLVED_AT, String(nowMs)).catch(() => {});
 
-    let user: any = null;
+    let user: any = options?.userId ? { id: options.userId } : null;
     const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
-    user = sessionData?.session?.user ?? null;
-    if (!user) {
+    if (sessionData?.session?.user) {
+      user = sessionData.session.user;
+    } else if (!user) {
       const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
       user = userData?.user ?? null;
     }
-    if (!user) return false;
+    if (!user?.id) {
+      DeviceEventEmitter.emit(OWN_SOS_CHANGED_EVENT, { active: false, userId: null });
+      return false;
+    }
+
+    await removeQueuedSOSEventsForUser(user.id).catch(() => {});
+    // Broadcast locally immediately so Home and Tracker clear red zone & danger tags with 0ms delay
+    DeviceEventEmitter.emit(OWN_SOS_CHANGED_EVENT, { active: false, userId: user.id });
 
     let cachedProfile: { id?: string; name?: string; phone?: string; avatar_url?: string } | null = null;
     try {
@@ -658,21 +827,41 @@ export async function resolveSilentSOS(): Promise<boolean> {
       if (rawProfile) cachedProfile = JSON.parse(rawProfile);
     } catch {}
 
-    const { senderName } = await resolveSenderIdentity(user, cachedProfile);
+    const resolvedIdentity = await resolveSenderIdentity(user, cachedProfile);
+    const senderName = pickRealName(options?.senderName, resolvedIdentity.senderName) || resolvedIdentity.senderName;
 
-    // 1. Mark active database records resolved
-    await supabase
-      .from('sos_events')
-      .update({ status: 'resolved' })
-      .eq('user_id', user.id)
-      .eq('status', 'active');
+    // 1. Mark active database records resolved & refresh tracker timestamp
+    const hasCoords = typeof options?.lat === 'number' && typeof options?.lng === 'number';
+    await Promise.allSettled([
+      supabase
+        .from('sos_events')
+        .update({ status: 'resolved' })
+        .eq('user_id', user.id)
+        .eq('status', 'active'),
+      supabase.from('tracker').upsert(
+        {
+          user_id: user.id,
+          ...(hasCoords ? { lat: options!.lat, lng: options!.lng } : {}),
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id' }
+      ),
+      supabase.from('users').update({ updated_at: nowIso }).eq('id', user.id),
+    ]);
 
     // 2. Broadcast resolution to family devices
-    await supabase.channel('family-broadcast').send({
-      type: 'broadcast',
-      event: 'sos_resolved',
-      payload: { user_id: user.id },
-    });
+    await supabase
+      .channel('family-broadcast')
+      .send({
+        type: 'broadcast',
+        event: 'sos_resolved',
+        payload: {
+          user_id: user.id,
+          sender_name: senderName,
+          resolved_at: nowIso,
+        },
+      })
+      .catch(() => {});
 
     // 3. Notify family circle that danger is resolved
     const targetFamilyUserIds = await getPairedFamilyUserIds(user.id);
@@ -680,15 +869,22 @@ export async function resolveSilentSOS(): Promise<boolean> {
       await sendEmergencyPushNotification(
         targetFamilyUserIds,
         '✅ All-Clear: Emergency Resolved',
-        `${senderName} is safe. The emergency alarm has been cleared.`,
+        `${senderName} confirmed they are safe. The emergency SOS has been cleared.`,
         'sos',
         senderName
-      );
+      ).catch(() => {});
     }
 
     return true;
   } catch (e) {
-    console.warn('[SilentSOSService] Failed to resolve silent SOS:', e);
+    console.warn('[SilentSOSService] Failed to resolve active SOS:', e);
     return false;
   }
+}
+
+/**
+ * Resolves active silent SOS and sends an All-Clear notification to family members.
+ */
+export async function resolveSilentSOS(): Promise<boolean> {
+  return resolveOwnActiveSOS();
 }

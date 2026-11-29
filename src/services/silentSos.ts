@@ -1,6 +1,10 @@
 export {
   triggerSilentSOS,
   resolveSilentSOS,
+  resolveOwnActiveSOS,
+  recordOwnActiveSOS,
+  getOwnActiveSOSStatus,
+  getLastOwnSOSResolvedAt,
   getCovertSettings,
   saveCovertSettings,
   getActiveSilentSOSStatus,

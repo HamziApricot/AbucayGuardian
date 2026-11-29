@@ -13,6 +13,7 @@ import { queueSOSEvent } from '../utils/cache';
 import { sendEmergencyPushNotification } from '../services/EmergencyNotificationService';
 import { sendEmergencySMSToFamily } from '../services/EmergencySMSService';
 import { getDeviceBatteryLevel } from '../services/batteryService';
+import { recordOwnActiveSOS } from '../services/SilentSOSService';
 
 import { useAlert } from '../context/AlertContext';
 
@@ -123,6 +124,15 @@ export default function SOSScreen({ navigation }: Props) {
             triggered_at: new Date().toISOString(),
             status: 'active',
         };
+
+        if (user?.id) {
+            recordOwnActiveSOS(user.id, {
+                source: 'manual',
+                triggeredAt: event.triggered_at,
+                lat,
+                lng,
+            }).catch(() => {});
+        }
 
         // Try to insert to Supabase, queue offline if fail
         const { error } = await supabase.from('sos_events').insert(event);

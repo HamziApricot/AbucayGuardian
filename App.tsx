@@ -193,6 +193,17 @@ function GlobalEmergencyWatcher({ children }: { children: React.ReactNode }) {
             dismissEmergencyAlertNotifications().catch(() => { });
         });
 
+        const remoteSosResolvedSub = DeviceEventEmitter.addListener('onRemoteSOSResolved', (evt: any) => {
+            const resolvedUserId = evt?.userId;
+            setActiveNDRRMCAlert((prev) => {
+                if (prev && prev.alertType === 'sos' && (!resolvedUserId || !prev.fromUserId || prev.fromUserId === resolvedUserId)) {
+                    dismissEmergencyAlertNotifications().catch(() => { });
+                    return null;
+                }
+                return prev;
+            });
+        });
+
         const silentSosSentSub = DeviceEventEmitter.addListener('onSilentSOSSent', () => {
             if (Platform.OS !== 'android' || AppState.currentState === 'active') {
                 showToast({ message: 'SOS sent', type: 'success' });
@@ -364,6 +375,22 @@ function GlobalEmergencyWatcher({ children }: { children: React.ReactNode }) {
         // Expo foreground/background notification listener (ensures popup screen triggers for Expo/FCM push alerts)
         const expoSub = Notifications.addNotificationReceivedListener((notification) => {
             const data = (notification.request.content.data || {}) as any;
+            if (data?.type === 'family_activity' && data?.userId) {
+                DeviceEventEmitter.emit('onFamilyMemberActivity', {
+                    user_id: data.userId,
+                    member_name: data.memberName,
+                    kind: data.kind,
+                    event_type: data.eventType,
+                    place_label: data.placeLabel,
+                    place_category: data.placeCategory,
+                    movement_mode: data.movementMode,
+                    speed_kmh: data.speedKmh,
+                    lat: data.lat,
+                    lng: data.lng,
+                    timestamp: new Date().toISOString(),
+                });
+                return;
+            }
             if (isEmergencyNotificationData(data)) {
                 const normalized = normalizeEmergencyAlertData(data);
                 if (normalized) {
@@ -382,6 +409,7 @@ function GlobalEmergencyWatcher({ children }: { children: React.ReactNode }) {
             clearTimeout(updateCheckTimer);
             nativeAlertSub.remove();
             nativeDismissSub.remove();
+            remoteSosResolvedSub.remove();
             silentSosSentSub.remove();
             manualUpdateSub.remove();
             unsubCrashEvents();

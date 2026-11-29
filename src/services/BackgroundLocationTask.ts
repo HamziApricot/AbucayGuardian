@@ -5,6 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../lib/supabase';
 import { getDeviceBatteryLevel, getDevicePowerState } from './batteryService';
 import { reportLocationToCrashDetector } from './CrashDetectionService';
+import { evaluateOwnActivityAndNotify } from './ActivityTelemetryService';
 
 export const BACKGROUND_LOCATION_TASK = 'ABUCAY_BACKGROUND_LOCATION_TASK';
 const USER_ID_KEY = 'ABUCAY_BACKGROUND_USER_ID';
@@ -51,6 +52,13 @@ try {
           try {
             const userId = await AsyncStorage.getItem(USER_ID_KEY);
             if (userId) {
+              evaluateOwnActivityAndNotify({
+                userId,
+                lat: latitude,
+                lng: longitude,
+                speedMs: speed,
+                accuracyM: accuracy,
+              }).catch(() => {});
               const powerInfo = await getDevicePowerState().catch(() => null);
               const battery = powerInfo?.level ?? (await getDeviceBatteryLevel().catch(() => null));
               const isCharging = powerInfo?.isCharging ?? false;
@@ -139,34 +147,45 @@ try {
                 if (allMembers && allMembers.length > 0) {
                   const memberUserIds = allMembers.map((m: any) => m.member_user_id).filter(Boolean);
                   if (memberUserIds.length > 0) {
-                    const { data: trackerRows } = await supabase
+                    const { data: trackerRows, error: trackerErr } = await supabase
                       .from('tracker')
                       .select('*')
                       .in('user_id', memberUserIds);
 
-                    const merged = allMembers.map((m: any) => {
-                      const loc = trackerRows?.find((t: any) => t.user_id === m.member_user_id);
-                      const userFallback = m.member;
-                      const rawBattery = loc?.battery ?? m.battery ?? null;
-                      const normalizedBattery = rawBattery != null && rawBattery >= 0 ? (rawBattery > 1 ? rawBattery / 100 : rawBattery) : null;
+                    let prevCached: any[] = [];
+                    try {
+                      const prevRaw = await AsyncStorage.getItem('@abucay_cached_family_members');
+                      if (prevRaw) prevCached = JSON.parse(prevRaw) || [];
+                    } catch {}
 
-                      return {
-                        ...m,
-                        name: m.member?.name || m.name,
-                        phone: m.member?.phone || m.phone,
-                        lat: loc?.lat ?? userFallback?.lat ?? m.lat,
-                        lng: loc?.lng ?? userFallback?.lng ?? m.lng,
-                        accuracy: loc?.accuracy ?? 5,
-                        speed: loc?.speed ?? 0,
-                        battery: normalizedBattery,
-                        heading: loc?.heading ?? null,
-                        updated_at: loc?.updated_at || userFallback?.updated_at || m.updated_at,
-                        avatar_url: m.member?.avatar_url || m.avatar_url,
-                      };
-                    });
+                    if (!trackerErr || prevCached.length === 0) {
+                      const merged = allMembers.map((m: any) => {
+                        const loc = trackerRows?.find((t: any) => t.user_id === m.member_user_id);
+                        const userFallback = m.member;
+                        const old = prevCached.find(
+                          (c: any) => (m.member_user_id && c.member_user_id === m.member_user_id) || c.id === m.id
+                        );
+                        const rawBattery = loc?.battery ?? m.battery ?? old?.battery ?? null;
+                        const normalizedBattery = rawBattery != null && rawBattery >= 0 ? (rawBattery > 1 ? rawBattery / 100 : rawBattery) : null;
 
-                    await AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(merged));
-                    console.log(`[BackgroundLocationTask] Background-cached ${merged.length} family locations`);
+                        return {
+                          ...m,
+                          name: m.member?.name || m.name || old?.name,
+                          phone: m.member?.phone || m.phone || old?.phone,
+                          lat: loc?.lat ?? userFallback?.lat ?? m.lat ?? old?.lat,
+                          lng: loc?.lng ?? userFallback?.lng ?? m.lng ?? old?.lng,
+                          accuracy: loc?.accuracy ?? old?.accuracy ?? 5,
+                          speed: loc?.speed ?? old?.speed ?? 0,
+                          battery: normalizedBattery,
+                          heading: loc?.heading ?? old?.heading ?? null,
+                          updated_at: loc?.updated_at || userFallback?.updated_at || m.updated_at || old?.updated_at,
+                          avatar_url: m.member?.avatar_url || m.avatar_url || old?.avatar_url,
+                        };
+                      });
+
+                      await AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(merged));
+                      console.log(`[BackgroundLocationTask] Background-cached ${merged.length} family locations`);
+                    }
                   }
                 }
               } catch (fErr) {

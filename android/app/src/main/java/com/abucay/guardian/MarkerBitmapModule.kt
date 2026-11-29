@@ -76,6 +76,27 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
         val batteryPct = getOptionalInt(params, "batteryPct", -1)
         val batteryColorHex = getOptionalString(params, "batteryColor") ?: "#16A34A"
         val isCharging = getOptionalBoolean(params, "isCharging")
+        val atHome = getOptionalBoolean(params, "atHome")
+        val badgeKind = getOptionalString(params, "badgeKind")?.lowercase()?.ifBlank { null }
+            ?: when {
+                isSOS -> "sos"
+                atHome -> "home"
+                else -> "active"
+            }
+        val badgeColorHex = getOptionalString(params, "badgeColor") ?: when (badgeKind) {
+            "sos" -> "#DC2626"
+            "home" -> "#4F46E5"
+            "school" -> "#7C3AED"
+            "work" -> "#0284C7"
+            "hospital" -> "#DC2626"
+            "church" -> "#0D9488"
+            "place" -> "#D97706"
+            "transport" -> "#2563EB"
+            "walking" -> "#059669"
+            "left" -> "#D97706"
+            "offline" -> "#64748B"
+            else -> "#16A34A"
+        }
 
         renderExecutor.execute {
             try {
@@ -83,7 +104,7 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
                 val avatarBitmap = if (!avatarUrl.isNullOrBlank()) loadAvatarBitmap(avatarUrl) else null
                 val validAvatar = avatarBitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
                 val avatarStateTag = if (validAvatar != null) "img" else "txt"
-                val rawKey = "pin_v3|$memberId|${avatarUrl.orEmpty()}|$avatarStateTag|$initials|$isSelf|$isSOS|$isSelected|$ringColorHex|$statusColorHex|$batteryPct|$batteryColorHex|$isCharging"
+                val rawKey = "pin_v5|$memberId|${avatarUrl.orEmpty()}|$avatarStateTag|$initials|$isSelf|$isSOS|$isSelected|$ringColorHex|$statusColorHex|$batteryPct|$batteryColorHex|$isCharging|$badgeKind|$badgeColorHex"
                 val hash = sha256Short(rawKey)
                 val iconId = "pin_$hash"
 
@@ -102,7 +123,9 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
                             statusColor = parseColorSafe(statusColorHex, Color.parseColor("#22C55E")),
                             batteryPct = batteryPct,
                             batteryColor = parseColorSafe(batteryColorHex, Color.parseColor("#16A34A")),
-                            isCharging = isCharging
+                            isCharging = isCharging,
+                            badgeKind = badgeKind,
+                            badgeColor = parseColorSafe(badgeColorHex, Color.parseColor("#16A34A"))
                         ).apply { density = SPRITE_DENSITY }
                         writeBitmapAtomically(drawn, outFile)
                         spriteBitmapCache.put(iconId, drawn)
@@ -157,6 +180,86 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
                 }
             } catch (t: Throwable) {
                 promise.reject("COMPASS_RENDER_ERROR", t.message ?: "Failed to render compass", t)
+            }
+        }
+    }
+
+    @ReactMethod
+    fun renderHomePin(params: ReadableMap, promise: Promise) {
+        val homeId = getOptionalString(params, "homeId") ?: "home"
+        val label = getOptionalString(params, "label")?.take(18)?.ifBlank { "Home" } ?: "Home"
+        val isSelf = getOptionalBoolean(params, "isSelf")
+        val accentHex = getOptionalString(params, "accentColor") ?: if (isSelf) "#4F46E5" else "#0D9488"
+
+        renderExecutor.execute {
+            try {
+                val ctx = reactApplicationContext
+                val color = parseColorSafe(accentHex, Color.parseColor("#4F46E5"))
+                val hash = sha256Short("home_v1|$homeId|$label|$isSelf|$accentHex")
+                val iconId = "home_$hash"
+                val pinsDir = File(ctx.cacheDir, "marker_pins").apply { mkdirs() }
+                val outFile = File(pinsDir, "$iconId.png")
+
+                val spriteBitmap: Bitmap = synchronized(lockFor(iconId)) {
+                    loadSpriteBitmapLocked(iconId, outFile) ?: run {
+                        val drawn = drawBadgePinBitmap(label, "home", isSelf, color).apply { density = SPRITE_DENSITY }
+                        writeBitmapAtomically(drawn, outFile)
+                        spriteBitmapCache.put(iconId, drawn)
+                        drawn
+                    }
+                }
+
+                uploadSpritesToActiveMapViews(mapOf(iconId to spriteBitmap)) { inStyle ->
+                    val result = Arguments.createMap().apply {
+                        putString("iconId", iconId)
+                        putString("uri", Uri.fromFile(outFile).toString())
+                        putDouble("scale", SCALE.toDouble())
+                        putBoolean("inStyle", inStyle)
+                    }
+                    promise.resolve(result)
+                }
+            } catch (t: Throwable) {
+                promise.reject("HOME_RENDER_ERROR", t.message ?: "Failed to render home pin", t)
+            }
+        }
+    }
+
+    @ReactMethod
+    fun renderPlacePin(params: ReadableMap, promise: Promise) {
+        val placeId = getOptionalString(params, "placeId") ?: "place"
+        val category = getOptionalString(params, "category")?.lowercase()?.ifBlank { "other" } ?: "other"
+        val label = getOptionalString(params, "label")?.take(18)?.ifBlank { "Place" } ?: "Place"
+        val accentHex = getOptionalString(params, "accentColor") ?: "#7C3AED"
+
+        renderExecutor.execute {
+            try {
+                val ctx = reactApplicationContext
+                val color = parseColorSafe(accentHex, Color.parseColor("#7C3AED"))
+                val hash = sha256Short("place_v1|$placeId|$category|$label|$accentHex")
+                val iconId = "place_$hash"
+                val pinsDir = File(ctx.cacheDir, "marker_pins").apply { mkdirs() }
+                val outFile = File(pinsDir, "$iconId.png")
+
+                val spriteBitmap: Bitmap = synchronized(lockFor(iconId)) {
+                    loadSpriteBitmapLocked(iconId, outFile) ?: run {
+                        val drawn = drawBadgePinBitmap(label, category, true, color).apply { density = SPRITE_DENSITY }
+                        writeBitmapAtomically(drawn, outFile)
+                        spriteBitmapCache.put(iconId, drawn)
+                        drawn
+                    }
+                }
+
+                uploadSpritesToActiveMapViews(mapOf(iconId to spriteBitmap)) { inStyle ->
+                    val result = Arguments.createMap().apply {
+                        putString("iconId", iconId)
+                        putString("uri", Uri.fromFile(outFile).toString())
+                        putDouble("scale", SCALE.toDouble())
+                        putBoolean("inStyle", inStyle)
+                    }
+                    promise.resolve(result)
+                }
+            } catch (t: Throwable) {
+                promise.reject("PLACE_RENDER_ERROR", t.message ?: "Failed to render place pin", t)
             }
         }
     }
@@ -342,7 +445,9 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
         statusColor: Int,
         batteryPct: Int,
         batteryColor: Int,
-        isCharging: Boolean
+        isCharging: Boolean,
+        badgeKind: String,
+        badgeColor: Int
     ): Bitmap {
         val s = SCALE
         val hasBattery = batteryPct >= 0
@@ -478,6 +583,27 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
             canvas.drawCircle(badgeCx, badgeCy, r, paint)
         }
 
+        // Top-left circular status icon badge on EVERY member avatar (Home, School, Work, Transport, Walking, Left, Active, Offline, SOS)
+        val statusBadgeCx = cx - 19.5f * s
+        val statusBadgeCy = cy - 19.5f * s
+        val sr = 9.0f * s
+        paint.style = Paint.Style.FILL
+        paint.color = Color.argb(45, 15, 23, 42)
+        canvas.drawCircle(statusBadgeCx, statusBadgeCy + 1.2f * s, sr + 0.4f * s, paint)
+
+        paint.style = Paint.Style.FILL
+        paint.color = badgeColor
+        canvas.drawCircle(statusBadgeCx, statusBadgeCy, sr, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f * s
+        paint.color = Color.WHITE
+        canvas.drawCircle(statusBadgeCx, statusBadgeCy, sr, paint)
+
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        drawCategoryGlyph(canvas, statusBadgeCx, statusBadgeCy, s * 0.58f, badgeKind, paint)
+
         if (hasBattery) {
             val pillLabel = if (isCharging) "⚡$batteryPct%" else "$batteryPct%"
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -509,6 +635,22 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
 
         return bitmap
     }
+
+    private fun buildHouseGlyphPath(cx: Float, cy: Float, u: Float): Path =
+        Path().apply {
+            moveTo(cx, cy - 7.5f * u)
+            lineTo(cx + 8f * u, cy - 0.5f * u)
+            lineTo(cx + 5.8f * u, cy - 0.5f * u)
+            lineTo(cx + 5.8f * u, cy + 6.5f * u)
+            lineTo(cx + 1.8f * u, cy + 6.5f * u)
+            lineTo(cx + 1.8f * u, cy + 2.2f * u)
+            lineTo(cx - 1.8f * u, cy + 2.2f * u)
+            lineTo(cx - 1.8f * u, cy + 6.5f * u)
+            lineTo(cx - 5.8f * u, cy + 6.5f * u)
+            lineTo(cx - 5.8f * u, cy - 0.5f * u)
+            lineTo(cx - 8f * u, cy - 0.5f * u)
+            close()
+        }
 
     private fun drawTeardropTip(
         canvas: Canvas,
@@ -626,6 +768,235 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
         }
         canvas.drawPath(dartPath, dartFill)
         canvas.drawPath(dartPath, dartStroke)
+
+        return bitmap
+    }
+
+    private fun drawCategoryGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, category: String, paint: Paint) {
+        when (category) {
+            "home" -> canvas.drawPath(buildHouseGlyphPath(cx, cy, s), paint)
+            "school" -> {
+                // Mortarboard / graduation cap silhouette
+                val cap = Path().apply {
+                    moveTo(cx, cy - 6.2f * s)
+                    lineTo(cx + 8.5f * s, cy - 2f * s)
+                    lineTo(cx, cy + 2.2f * s)
+                    lineTo(cx - 8.5f * s, cy - 2f * s)
+                    close()
+                }
+                canvas.drawPath(cap, paint)
+                val base = Path().apply {
+                    moveTo(cx - 4.8f * s, cy + 1.2f * s)
+                    lineTo(cx, cy + 3.6f * s)
+                    lineTo(cx + 4.8f * s, cy + 1.2f * s)
+                    lineTo(cx + 4.8f * s, cy + 5.2f * s)
+                    quadTo(cx, cy + 7.2f * s, cx - 4.8f * s, cy + 5.2f * s)
+                    close()
+                }
+                canvas.drawPath(base, paint)
+            }
+            "work" -> {
+                // Briefcase silhouette
+                val handle = Path().apply {
+                    addRoundRect(
+                        RectF(cx - 3.2f * s, cy - 6.8f * s, cx + 3.2f * s, cy - 2.6f * s),
+                        1.5f * s, 1.5f * s, Path.Direction.CW
+                    )
+                }
+                val origStyle = paint.style
+                val origStroke = paint.strokeWidth
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 1.8f * s
+                canvas.drawPath(handle, paint)
+                paint.style = Paint.Style.FILL
+                paint.strokeWidth = origStroke
+                canvas.drawRoundRect(
+                    RectF(cx - 7.5f * s, cy - 3.2f * s, cx + 7.5f * s, cy + 6.2f * s),
+                    2f * s, 2f * s, paint
+                )
+                paint.style = origStyle
+            }
+            "hospital" -> {
+                // Medical cross
+                canvas.drawRoundRect(
+                    RectF(cx - 2.3f * s, cy - 7f * s, cx + 2.3f * s, cy + 7f * s),
+                    1f * s, 1f * s, paint
+                )
+                canvas.drawRoundRect(
+                    RectF(cx - 7f * s, cy - 2.3f * s, cx + 7f * s, cy + 2.3f * s),
+                    1f * s, 1f * s, paint
+                )
+            }
+            "transport" -> {
+                // Sleek car silhouette
+                val cabin = Path().apply {
+                    moveTo(cx - 5.2f * s, cy - 0.8f * s)
+                    lineTo(cx - 3.6f * s, cy - 5.2f * s)
+                    lineTo(cx + 3.6f * s, cy - 5.2f * s)
+                    lineTo(cx + 5.2f * s, cy - 0.8f * s)
+                    close()
+                }
+                canvas.drawPath(cabin, paint)
+                canvas.drawRoundRect(
+                    RectF(cx - 7.4f * s, cy - 1.2f * s, cx + 7.4f * s, cy + 4.4f * s),
+                    1.8f * s, 1.8f * s, paint
+                )
+                canvas.drawCircle(cx - 4.5f * s, cy + 5.2f * s, 1.7f * s, paint)
+                canvas.drawCircle(cx + 4.5f * s, cy + 5.2f * s, 1.7f * s, paint)
+            }
+            "walking" -> {
+                // Striding person silhouette
+                canvas.drawCircle(cx + 0.5f * s, cy - 5.6f * s, 2.2f * s, paint)
+                val origStyle = paint.style
+                val origStroke = paint.strokeWidth
+                val origCap = paint.strokeCap
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 2.1f * s
+                paint.strokeCap = Paint.Cap.ROUND
+                // Torso
+                canvas.drawLine(cx + 0.4f * s, cy - 2.8f * s, cx - 0.5f * s, cy + 2.2f * s, paint)
+                // Arms
+                canvas.drawLine(cx - 3.6f * s, cy + 0.4f * s, cx + 3.8f * s, cy - 1.6f * s, paint)
+                // Front & back legs
+                canvas.drawLine(cx - 0.5f * s, cy + 2.2f * s, cx + 3.8f * s, cy + 7.2f * s, paint)
+                canvas.drawLine(cx - 0.5f * s, cy + 2.2f * s, cx - 4.0f * s, cy + 7.0f * s, paint)
+                paint.style = origStyle
+                paint.strokeWidth = origStroke
+                paint.strokeCap = origCap
+            }
+            "left" -> {
+                // Departure arrow exiting door
+                val origStyle = paint.style
+                val origStroke = paint.strokeWidth
+                val origCap = paint.strokeCap
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 2.0f * s
+                paint.strokeCap = Paint.Cap.ROUND
+                canvas.drawLine(cx - 5.5f * s, cy, cx + 4.8f * s, cy, paint)
+                canvas.drawLine(cx + 1.2f * s, cy - 3.8f * s, cx + 5.2f * s, cy, paint)
+                canvas.drawLine(cx + 1.2f * s, cy + 3.8f * s, cx + 5.2f * s, cy, paint)
+                canvas.drawLine(cx - 5.5f * s, cy - 5.2f * s, cx - 5.5f * s, cy + 5.2f * s, paint)
+                paint.style = origStyle
+                paint.strokeWidth = origStroke
+                paint.strokeCap = origCap
+            }
+            "active" -> {
+                // Crisp checkmark
+                val origStyle = paint.style
+                val origStroke = paint.strokeWidth
+                val origCap = paint.strokeCap
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 2.4f * s
+                paint.strokeCap = Paint.Cap.ROUND
+                canvas.drawLine(cx - 4.8f * s, cy + 0.3f * s, cx - 1.2f * s, cy + 4.2f * s, paint)
+                canvas.drawLine(cx - 1.2f * s, cy + 4.2f * s, cx + 5.2f * s, cy - 3.8f * s, paint)
+                paint.style = origStyle
+                paint.strokeWidth = origStroke
+                paint.strokeCap = origCap
+            }
+            "offline" -> {
+                // Pause / sleep dual vertical bars
+                canvas.drawRoundRect(RectF(cx - 4.2f * s, cy - 5.0f * s, cx - 1.3f * s, cy + 5.0f * s), 1.2f * s, 1.2f * s, paint)
+                canvas.drawRoundRect(RectF(cx + 1.3f * s, cy - 5.0f * s, cx + 4.2f * s, cy + 5.0f * s), 1.2f * s, 1.2f * s, paint)
+            }
+            "sos" -> {
+                // Bold exclamation mark
+                canvas.drawRoundRect(RectF(cx - 1.6f * s, cy - 6.5f * s, cx + 1.6f * s, cy + 2.2f * s), 1.4f * s, 1.4f * s, paint)
+                canvas.drawCircle(cx, cy + 5.4f * s, 1.7f * s, paint)
+            }
+            else -> {
+                // Star / bookmark emblem
+                val star = Path().apply {
+                    moveTo(cx, cy - 7.4f * s)
+                    lineTo(cx + 2.3f * s, cy - 2.5f * s)
+                    lineTo(cx + 7.6f * s, cy - 1.8f * s)
+                    lineTo(cx + 3.7f * s, cy + 1.9f * s)
+                    lineTo(cx + 4.7f * s, cy + 7.1f * s)
+                    lineTo(cx, cy + 4.5f * s)
+                    lineTo(cx - 4.7f * s, cy + 7.1f * s)
+                    lineTo(cx - 3.7f * s, cy + 1.9f * s)
+                    lineTo(cx - 7.6f * s, cy - 1.8f * s)
+                    lineTo(cx - 2.3f * s, cy - 2.5f * s)
+                    close()
+                }
+                canvas.drawPath(star, paint)
+            }
+        }
+    }
+
+    private fun drawBadgePinBitmap(label: String, category: String, isSelf: Boolean, accentColor: Int): Bitmap {
+        val s = SCALE
+        val widthDp = 114f
+        val heightDp = 72f
+        val w = (widthDp * s).toInt()
+        val h = (heightDp * s).toInt()
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+
+        val cx = w / 2f
+        val cy = 22f * s
+        val bezelRadius = 18.5f * s
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        // Subtle drop shadow behind badge
+        paint.style = Paint.Style.FILL
+        paint.color = Color.argb(46, 15, 23, 42)
+        canvas.drawCircle(cx, cy + 2f * s, bezelRadius + 0.8f * s, paint)
+
+        // Porcelain white outer bezel
+        paint.color = Color.WHITE
+        canvas.drawCircle(cx, cy, bezelRadius, paint)
+
+        // Accent ring
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.5f * s
+        paint.color = accentColor
+        canvas.drawCircle(cx, cy, 15.5f * s, paint)
+
+        // Inner solid circle
+        paint.style = Paint.Style.FILL
+        paint.color = accentColor
+        canvas.drawCircle(cx, cy, 13.5f * s, paint)
+
+        // Crisp white category silhouette inside circle
+        paint.color = Color.WHITE
+        drawCategoryGlyph(canvas, cx, cy, s, category, paint)
+
+        // Pill label directly below house circle + compact pointer
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor(if (isSelf) "#312E81" else "#0F172A")
+            textSize = 9.5f * s
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val textW = labelPaint.measureText(label)
+        val pillW = minOf(widthDp * s - 8f * s, maxOf(46f * s, textW + 16f * s))
+        val pillH = 17.5f * s
+        val pillTop = cy + bezelRadius - 2f * s
+        val pointerTopY = pillTop + pillH - 1.5f * s
+        val tipBottomY = pointerTopY + 9.5f * s
+
+        paint.color = Color.argb(56, 15, 23, 42)
+        canvas.drawOval(
+            RectF(cx - 4f * s, tipBottomY - 1.2f * s, cx + 4f * s, tipBottomY + 1.6f * s),
+            paint
+        )
+
+        drawTeardropTip(canvas, cx, pointerTopY, tipBottomY, accentColor, s)
+
+        val pillRect = RectF(cx - pillW / 2f, pillTop, cx + pillW / 2f, pillTop + pillH)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        canvas.drawRoundRect(pillRect, 8.75f * s, 8.75f * s, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.5f * s
+        paint.color = accentColor
+        canvas.drawRoundRect(pillRect, 8.75f * s, 8.75f * s, paint)
+
+        val textBase = pillTop + pillH / 2f - (labelPaint.descent() + labelPaint.ascent()) / 2f
+        canvas.drawText(label, cx, textBase, labelPaint)
 
         return bitmap
     }

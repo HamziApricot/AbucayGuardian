@@ -1,15 +1,23 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     View, Text, StyleSheet, ScrollView, TouchableOpacity,
-    Linking, Dimensions, Animated, Alert, Vibration,
+    Linking, Dimensions, Animated, DeviceEventEmitter,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, Spacing, BorderRadius } from '../constants/theme';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { useAlert } from '../context/AlertContext';
 import { HOTLINES } from '../constants/hotlines';
 import { PROCEDURES } from '../constants/procedures';
+import { SOSSafeCheckInModal } from '../components/SOSSafeCheckInModal';
+import {
+    getOwnActiveSOSStatus,
+    resolveOwnActiveSOS,
+    type ActiveSilentSOSStatus,
+} from '../services/SilentSOSService';
 
 const { width } = Dimensions.get('window');
 
@@ -25,9 +33,106 @@ const QuickCard = ({ icon, label, color, onPress }: any) => (
 );
 
 export default function HomeScreen({ navigation }: Props) {
-    const { userProfile } = useAuth();
+    const { user, userProfile } = useAuth();
+    const { showToast } = useAlert();
     const insets = useSafeAreaInsets();
     const pulseAnim = useRef(new Animated.Value(1)).current;
+    const [ownActiveSOS, setOwnActiveSOS] = useState<ActiveSilentSOSStatus | null>(null);
+    const [showSafeCheckInModal, setShowSafeCheckInModal] = useState(false);
+    const [isResolvingSOS, setIsResolvingSOS] = useState(false);
+    const dismissedThisVisitRef = useRef(false);
+
+    const syncOwnActiveSOS = useCallback(async (promptIfActive: boolean) => {
+        if (!user?.id) {
+            setOwnActiveSOS(null);
+            setShowSafeCheckInModal(false);
+            return;
+        }
+        const activeStatus = await getOwnActiveSOSStatus(user.id);
+        setOwnActiveSOS(activeStatus);
+        if (activeStatus && promptIfActive && !dismissedThisVisitRef.current) {
+            setShowSafeCheckInModal(true);
+        } else if (!activeStatus) {
+            setShowSafeCheckInModal(false);
+        }
+    }, [user?.id]);
+
+    useFocusEffect(
+        useCallback(() => {
+            dismissedThisVisitRef.current = false;
+            syncOwnActiveSOS(true);
+        }, [syncOwnActiveSOS])
+    );
+
+    useEffect(() => {
+        if (!user?.id) return;
+        const ownSosSub = DeviceEventEmitter.addListener('onOwnSOSChanged', (evt: any) => {
+            if (evt?.userId && evt.userId !== user.id) return;
+            if (evt?.active) {
+                dismissedThisVisitRef.current = false;
+                setOwnActiveSOS(
+                    evt.status || {
+                        active: true,
+                        source: 'manual',
+                        triggeredAt: new Date().toISOString(),
+                        lat: 0,
+                        lng: 0,
+                    }
+                );
+                setShowSafeCheckInModal(true);
+            } else {
+                setOwnActiveSOS(null);
+                setShowSafeCheckInModal(false);
+            }
+        });
+
+        const sosRowSub = supabase
+            .channel(`home-own-sos-${user.id}`)
+            .on(
+                'postgres_changes',
+                { event: '*', schema: 'public', table: 'sos_events', filter: `user_id=eq.${user.id}` },
+                (payload) => {
+                    const row = payload.new as any;
+                    if (row?.status === 'active') {
+                        dismissedThisVisitRef.current = false;
+                        syncOwnActiveSOS(true);
+                    } else if (row?.status && row.status !== 'active') {
+                        setOwnActiveSOS(null);
+                        setShowSafeCheckInModal(false);
+                    }
+                }
+            )
+            .subscribe();
+
+        return () => {
+            ownSosSub.remove();
+            supabase.removeChannel(sosRowSub);
+        };
+    }, [user?.id, syncOwnActiveSOS]);
+
+    const handleConfirmSafeFromHome = async () => {
+        if (isResolvingSOS) return;
+        setIsResolvingSOS(true);
+        try {
+            await resolveOwnActiveSOS({
+                userId: user?.id,
+                senderName: userProfile?.name || user?.user_metadata?.name,
+            });
+            setOwnActiveSOS(null);
+            setShowSafeCheckInModal(false);
+            showToast({
+                message: '✅ Marked Safe! Danger zone & SOS alert cleared for your family.',
+                type: 'success',
+            });
+        } finally {
+            setIsResolvingSOS(false);
+        }
+    };
+
+    const handleKeepSOSActiveFromHome = () => {
+        dismissedThisVisitRef.current = true;
+        setShowSafeCheckInModal(false);
+    };
 
     React.useEffect(() => {
         const pulse = Animated.loop(
@@ -46,6 +151,7 @@ export default function HomeScreen({ navigation }: Props) {
     const topHotlines = HOTLINES.slice(0, 3);
 
     return (
+        <View style={styles.container}>
         <ScrollView style={styles.container} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
             {/* Header */}
             <View style={styles.headerBg}>
@@ -73,6 +179,20 @@ export default function HomeScreen({ navigation }: Props) {
                     </TouchableOpacity>
                 </View>
                 <Text style={styles.sosTip}>Tap to activate SOS alert</Text>
+
+                {ownActiveSOS && (
+                    <TouchableOpacity
+                        style={styles.activeSosPill}
+                        onPress={() => setShowSafeCheckInModal(true)}
+                        activeOpacity={0.85}
+                    >
+                        <View style={styles.activeSosDot} />
+                        <Text style={styles.activeSosPillText}>
+                            Your SOS is active • Tap if you're safe & okay
+                        </Text>
+                        <Ionicons name="shield-checkmark" size={16} color="#FFFFFF" />
+                    </TouchableOpacity>
+                )}
             </View>
 
             {/* Quick Actions */}
@@ -141,6 +261,15 @@ export default function HomeScreen({ navigation }: Props) {
 
             <View style={{ height: 80 }} />
         </ScrollView>
+
+        <SOSSafeCheckInModal
+            visible={showSafeCheckInModal && Boolean(ownActiveSOS)}
+            sosStatus={ownActiveSOS}
+            isResolving={isResolvingSOS}
+            onConfirmSafe={handleConfirmSafeFromHome}
+            onKeepSOSActive={handleKeepSOSActiveFromHome}
+        />
+        </View>
     );
 }
 
@@ -191,6 +320,35 @@ const styles = StyleSheet.create({
     sosBtnText: { color: Colors.white, fontSize: 22, fontWeight: '900', letterSpacing: 2 },
     sosBtnSub: { color: 'rgba(255,255,255,0.8)', fontSize: 10, marginTop: -2 },
     sosTip: { textAlign: 'center', color: 'rgba(255,255,255,0.5)', fontSize: 11, marginBottom: 4 },
+    activeSosPill: {
+        alignSelf: 'center',
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        marginTop: 10,
+        backgroundColor: '#DC2626',
+        borderWidth: 1,
+        borderColor: 'rgba(255,255,255,0.35)',
+        paddingHorizontal: 14,
+        paddingVertical: 8,
+        borderRadius: 999,
+        shadowColor: '#DC2626',
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.35,
+        shadowRadius: 8,
+        elevation: 5,
+    },
+    activeSosDot: {
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+        backgroundColor: '#FECACA',
+    },
+    activeSosPillText: {
+        color: '#FFFFFF',
+        fontSize: 12,
+        fontWeight: '800',
+    },
     section: { padding: Spacing.lg, paddingBottom: 0 },
     sectionRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: Spacing.sm },
     sectionTitle: { fontSize: 16, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },

@@ -2,7 +2,29 @@
 
 All notable changes to **Abucay Guardian** are documented in this file.
 
-## [2.3.0] - 2026-11-29
+## [3.0.0] - 2026-11-29
+
+### Added
+- **Customizable Zone Radius for Home, School & All Places (`ZoneRadiusSelector.tsx`, `HomeService.ts`, `PlaceService.ts`, `HomeSetupModal.tsx`, `AddPlaceModal.tsx`, `ActivityTelemetryService.ts`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`)**:
+  - Added a radius picker (`30m`–`1000m` with `50m`, `85m`, `150m`, `300m`, `500m` presets and `±25m` steppers) when configuring Home, School, Work, or any Saved Place, dynamically scaling both the map zone circle and arrival/departure geofence alerts.
+- **Mandatory Home Setup for All Users (`HomeService.ts`, `HomeSetupModal.tsx`, `AppNavigator.tsx`)**:
+  - Prompts every user (both newly registered and existing accounts) who has not yet configured a Home location to set one via **"This Is My Home"** (current GPS) or **"Search Address"** before continuing.
+- **Place Arrival / Departure & Movement Speed Push Notifications + Avatar Status Icons (`ActivityTelemetryService.ts`, `EmergencyNotificationService.ts`, `BackgroundLocationTask.ts`, `MarkerBitmapModule.kt`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`, `FamilyActionSheet.tsx`, `FamilyTrackerScreen.tsx`)**:
+  - Sends live family push notifications (`family_activity_alerts_v1` non-alarm channel) and real-time broadcasts whenever a member arrives at or leaves **Home**, **School**, **Work**, or any saved place (`85m` / `135m` hysteresis), and when transitioning into **Walking** (`>= 2.5 km/h`) or **Transportation** (`>= 14 km/h`) with confirmation & anti-spam cooldowns.
+  - Displays live status dialogues on the map and bottom sheet cards (`Arrived at ...`, `At ... for ...`, `Left ...`, `Walking • XX km/h`, `Transportation • XX km/h`) paired with crisp circular vector status badges directly on top-left of every avatar pin (`home`, `school`, `work`, `hospital`, `transport` car, `walking` figure, `left` door exit, `active` check, `offline`, and `sos`).
+- **"Add" Places Menu & Map Pin Picker (`PlaceService.ts`, `AddPlaceModal.tsx`, `FamilyTrackerScreen.tsx`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`, `MarkerBitmapModule.kt`)**:
+  - Added an **Add** button with icon on the Family Tracker opening a Life360-style menu to add **School**, **Work**, **Home**, **Clinic / Hospital**, **Church / Hub**, or **Custom Place**.
+  - Supports **Address Search** (Nominatim + Photon), **Current GPS**, and interactive **Locate on Map** crosshair pin dropping with live reverse-geocoded addresses and custom native `3x` category pins.
+- **SOS "Are You Safe & Okay?" Check-In Dialogue (`SOSSafeCheckInModal.tsx`, `HomeScreen.tsx`, `FamilyTrackerScreen.tsx`, `SOSScreen.tsx`, `SilentSOSService.ts`)**:
+  - Automatically shows a confirmation dialogue popup on **Home** and **Tracker** for the member whose SOS is currently active asking **"Are you safe & okay?"**.
+  - Tapping **"Yes, I'm Safe & Okay"** marks the SOS resolved, removes the map's red SOS danger zones and **`IN DANGER`** labels across all family devices, clears the active danger banner/card highlights, and sends an All-Clear update.
+- **Life360-Style Map Layer Picker (`MapLayerPickerModal.tsx`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`)**:
+  - Replaced the map theme toggle with a frosted **Layers** icon button opening a Life360-inspired **Map Type** menu with **Auto** (street zoomed out, full-opacity Google Satellite Hybrid when zoomed in), **Liberty** (3D vector streets), and **Satellite** (full `1.0` opacity aerial imagery down to `z=20` with seamless overzooming).
+- **Member "At Home" Marker Icon & Dwell Dialogue (`MarkerBitmapModule.kt`, `HomeService.ts`, `FamilyMapNative3D.tsx`, `FamilyActionSheet.tsx`, `FamilyTrackerScreen.tsx`)**:
+  - Added an indigo circular House badge on member avatar markers and an `"At home for (minutes/hours)"` Life360 dialogue bubble when a member is within their set Home zone (`85m` / `125m` hysteresis), synced with persisted arrival dwell timestamps.
+- **First-Time Home Setup Prompt & Shared Family Homes (`HomeService.ts`, `HomeSetupModal.tsx`, `AppNavigator.tsx`, `FamilyTrackerScreen.tsx`, `ProfileScreen.tsx`, `MarkerBitmapModule.kt`, `schema.sql`)**:
+  - Prompts users on first app entry to set their Home via **"This Is My Home"** (current GPS + reverse geocoded address) or **"Search Address"** (Nominatim + Photon geocoding search).
+  - Syncs every family member's Home across all members in the circle via Supabase `users` + real-time broadcast cache, rendering native `3x` House pins + `75m` Home safe zones with tap-to-navigate directions for every member's Home.
 
 ### Changed & Improved
 - **Smooth Map-Locked Native Avatar Markers & Compass Beams (`FamilyMapNative3D.tsx`, `MarkerBitmapModule.kt`, `EmergencyAudioPackage.kt`)**:
@@ -13,9 +35,13 @@ All notable changes to **Abucay Guardian** are documented in this file.
 - **Default Compact Pin Pointer (`MarkerBitmapModule.kt`, `FamilyMapNative3D.tsx`)**:
   - Adjusted the bottom teardrop pointer height to a balanced `11dp` (`91dp` pin height with battery pill / `77dp` without) and aligned `MemberCalloutAnnotation` vertical offsets (`-86` / `-72`).
 - **Version Bump (`app.json`, `package.json`, `package-lock.json`, `android/app/build.gradle`, `AppUpdateService.ts`, `ProfileScreen.tsx`)**:
-  - Updated app version to `2.3.0` and Android `versionCode` to `5`.
+  - Updated app version to `3.0.0` and Android `versionCode` to `6`.
 
 ### Fixed
+- **Offline Family Members Disappearing After ~1 Minute (`FamilyTrackerScreen.tsx`, `HomeService.ts`)**:
+  - Prevented failed/timed-out Supabase `family_members`, `tracker`, and `users` offline responses (`{ data: null, error }`) from wiping cached `@abucay_cached_family_members` and peer Home locations during periodic 15s polls; preserved last known GPS coordinates and telemetry indefinitely offline.
+- **Avatar Markers Hidden Behind School / Police / Place Pins (`FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`)**:
+  - Anchored safety POI layers (`beforeId="family-homes-layer"`), Home/Saved Place layers (`beforeId="family-compass-layer"`), and Compass beams (`beforeId="family-pins-layer"`) strictly beneath `family-pins-layer` (`symbol-z-order: 'source'`, Expo `zIndex >= 300`) so member avatar markers always render on top of School, Work, Police, Hospital, and Home pins.
 - **Map Tracker Open Crash (`DownloadMapImageTask` `AsyncTask #2` NPE)**:
   - Bypassed MapLibre's `<Images>` / Fresco `AsyncTask` loader (`DownloadMapImageTask.doInBackground`) for member pins and compass beams by injecting bitmaps directly via `Style.addImage`, eliminating `NullPointerException: println needs a message`.
 - **MapLibre v11 Prop & Annotation Crashes (`FamilyMapNative3D.tsx`)**:

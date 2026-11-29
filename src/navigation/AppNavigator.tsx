@@ -27,6 +27,8 @@ import FamilyMembersScreen from '../screens/FamilyMembersScreen';
 import EmergencyPlanScreen from '../screens/EmergencyPlanScreen';
 import ProfileScreen from '../screens/ProfileScreen';
 import DisguisedCalculator from '../components/DisguisedCalculator';
+import { HomeSetupModal } from '../components/HomeSetupModal';
+import { shouldShowInitialHomePrompt } from '../services/HomeService';
 
 const Stack = createNativeStackNavigator();
 const Tab = createBottomTabNavigator();
@@ -122,15 +124,48 @@ function CovertCalculatorScreen({ navigation }: any) {
 }
 
 function AuthenticatedRootStack() {
+    const { user, userProfile, refreshProfile } = useAuth();
+    const [showInitialHomeModal, setShowInitialHomeModal] = useState(false);
+
+    useEffect(() => {
+        if (!user?.id) return;
+        let active = true;
+        shouldShowInitialHomePrompt(user.id, userProfile?.home_lat, userProfile?.home_lng)
+            .then((needed) => {
+                if (active && needed) {
+                    setShowInitialHomeModal(true);
+                }
+            })
+            .catch(() => {});
+        return () => {
+            active = false;
+        };
+    }, [user?.id, userProfile?.home_lat, userProfile?.home_lng]);
+
     return (
-        <RootStack.Navigator screenOptions={{ headerShown: false }}>
-            <RootStack.Screen name="MainTabs" component={MainTabs} />
-            <RootStack.Screen
-                name="CovertCalculator"
-                component={CovertCalculatorScreen}
-                options={{ animation: 'slide_from_bottom' }}
-            />
-        </RootStack.Navigator>
+        <>
+            <RootStack.Navigator screenOptions={{ headerShown: false }}>
+                <RootStack.Screen name="MainTabs" component={MainTabs} />
+                <RootStack.Screen
+                    name="CovertCalculator"
+                    component={CovertCalculatorScreen}
+                    options={{ animation: 'slide_from_bottom' }}
+                />
+            </RootStack.Navigator>
+            {user?.id && (
+                <HomeSetupModal
+                    visible={showInitialHomeModal}
+                    userId={user.id}
+                    ownerName={userProfile?.name || user?.user_metadata?.name || 'You'}
+                    isFirstTimePrompt={true}
+                    onSaved={() => {
+                        setShowInitialHomeModal(false);
+                        refreshProfile().catch(() => {});
+                    }}
+                    onClose={() => setShowInitialHomeModal(false)}
+                />
+            )}
+        </>
     );
 }
 

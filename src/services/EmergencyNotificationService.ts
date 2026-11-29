@@ -1,4 +1,4 @@
-import { Platform, Vibration, Linking } from 'react-native';
+import { Platform, Vibration, Linking, DeviceEventEmitter } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import { supabase } from '../lib/supabase';
@@ -55,6 +55,7 @@ export const EMERGENCY_ALERT_SOUND = 'alert.mp3';
 export const NOTIFEE_CHECKIN_CHANNEL_ID = 'guardian_checkin_channel_v3';
 export const EXPO_CHECKIN_CHANNEL_ID = 'guardian_checkin_channel_v3';
 export const SAFETY_CHECK_SOUND = 'notif.mp3';
+export const FAMILY_ACTIVITY_CHANNEL_ID = 'family_activity_alerts_v1';
 
 // Backward compatibility aliases
 export const NDRRMC_EMERGENCY_CHANNEL_ID = EXPO_SIREN_CHANNEL_ID;
@@ -307,6 +308,16 @@ export async function initEmergencyNotifications(): Promise<void> {
         enableVibrate: false,
         enableLights: false,
         sound: null,
+        lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      });
+
+      // Channel for family arrival/departure & walking/transportation status updates
+      await Notifications.setNotificationChannelAsync(FAMILY_ACTIVITY_CHANNEL_ID, {
+        name: '📍 Family Places & Movement Alerts',
+        importance: Notifications.AndroidImportance.HIGH,
+        sound: 'default',
+        enableVibrate: true,
+        vibrationPattern: [0, 180, 90, 180],
         lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
       });
 
@@ -1193,6 +1204,61 @@ export async function sendEmergencyPushNotification(
   }
 }
 
+/**
+ * Sends a clean, non-alarm push notification to family members when someone arrives/leaves
+ * Home/School/Work or starts Walking / Transportation.
+ */
+export async function sendFamilyActivityPushNotification(params: {
+  targetUserIds: string[];
+  title: string;
+  body: string;
+  data?: Record<string, any>;
+}): Promise<void> {
+  const { targetUserIds, title, body, data } = params;
+  if (!targetUserIds || targetUserIds.length === 0) return;
+
+  try {
+    const { data: usersWithTokens, error } = await supabase
+      .from('users')
+      .select('id, push_token')
+      .in('id', targetUserIds);
+
+    if (error || !usersWithTokens) return;
+
+    const tokens = usersWithTokens
+      .map((u: any) => u.push_token)
+      .filter((t: any) => typeof t === 'string' && t.startsWith('ExponentPushToken'));
+
+    if (tokens.length === 0) return;
+
+    const messages = tokens.map((toToken: string) => ({
+      to: toToken,
+      sound: 'default',
+      title,
+      body,
+      priority: 'high',
+      channelId: FAMILY_ACTIVITY_CHANNEL_ID,
+      _displayInForeground: true,
+      data: {
+        type: 'family_activity',
+        ...(data || {}),
+      },
+    }));
+
+    await fetch('https://exp.host/--/api/v2/push/send', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Accept-encoding': 'gzip, deflate',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(messages),
+    });
+  } catch (err) {
+    console.warn('[NotificationService] Family activity push error:', err);
+  }
+}
+
 export interface EmergencyAlertCallbacks {
   onLoudPing?: (fromName: string) => void;
   onCheckInRequest?: (fromName: string, fromAvatar?: string, lat?: number, lng?: number) => void;
@@ -1687,6 +1753,77 @@ export function listenForEmergencyAlerts(
         }).catch(() => {});
         currentAlertCallbacks?.onCheckInReply?.(sender, true);
       }
+    })
+    .on('broadcast', { event: 'sos_resolved' }, (event) => {
+      const payload = event.payload;
+      if (!payload || payload.user_id === currentUserId) return;
+      DeviceEventEmitter.emit('onRemoteSOSResolved', {
+        userId: payload.user_id,
+        senderName: payload.sender_name || null,
+      });
+      dismissEmergencyAlertNotifications().catch(() => {});
+      const sender = payload.sender_name || 'Family Member';
+      Notifications.scheduleNotificationAsync({
+        content: {
+          title: `✅ ${sender} is Safe & Okay`,
+          body: 'Their emergency SOS has been cleared on the family map.',
+          sound: true,
+          priority: Notifications.AndroidNotificationPriority.DEFAULT,
+        },
+        trigger: null,
+      }).catch(() => {});
+      currentAlertCallbacks?.onCheckInReply?.(sender, true);
+    })
+    .on('broadcast', { event: 'member_activity' }, async (event) => {
+      const payload = event.payload;
+      if (!payload || !payload.user_id || payload.user_id === currentUserId) return;
+
+      const isFamily = await isUserInFamily(currentUserId, payload.user_id);
+      if (!isFamily) return;
+
+      DeviceEventEmitter.emit('onFamilyMemberActivity', payload);
+
+      const dedupKey = `${payload.kind || 'act'}_${payload.event_type || payload.movement_mode || 'info'}_${payload.place_id || ''}`;
+      if (shouldDeduplicateIncomingAlert(dedupKey, payload.user_id)) return;
+
+      const resolved = await resolveFamilySenderInfo(currentUserId, payload.user_id, payload.member_name);
+      const firstName = (resolved.name || 'Family Member').trim().split(/\s+/)[0] || 'Member';
+      const title =
+        payload.title ||
+        (payload.kind === 'place'
+          ? payload.event_type === 'arrived'
+            ? `📍 ${firstName} arrived at ${payload.place_label || 'a place'}`
+            : `🚶 ${firstName} left ${payload.place_label || 'a place'}`
+          : payload.movement_mode === 'transport'
+          ? `🚗 ${firstName} is in transportation`
+          : `🚶 ${firstName} is walking`);
+      const body =
+        payload.body ||
+        (payload.kind === 'place'
+          ? `${firstName} ${payload.event_type === 'arrived' ? 'arrived at' : 'left'} ${payload.place_label || 'saved place'}.`
+          : `${firstName} is moving at ${payload.speed_kmh || 0} km/h.`);
+
+      Notifications.scheduleNotificationAsync({
+        content: {
+          title,
+          body,
+          sound: 'default',
+          priority: Notifications.AndroidNotificationPriority.HIGH,
+          data: {
+            type: 'family_activity',
+            userId: payload.user_id,
+            kind: payload.kind,
+            placeLabel: payload.place_label,
+            eventType: payload.event_type,
+            movementMode: payload.movement_mode,
+            speedKmh: payload.speed_kmh,
+          },
+        },
+        trigger:
+          Platform.OS === 'android'
+            ? ({ channelId: FAMILY_ACTIVITY_CHANNEL_ID } as any)
+            : null,
+      }).catch(() => {});
     })
     .subscribe();
 

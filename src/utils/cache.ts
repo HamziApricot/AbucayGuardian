@@ -67,6 +67,23 @@ export const clearSOSQueue = async (): Promise<void> => {
     }
 };
 
+export const removeQueuedSOSEventsForUser = async (userId: string): Promise<void> => {
+    try {
+        const raw = await AsyncStorage.getItem(SOS_QUEUE_KEY);
+        if (!raw) return;
+        const queue = JSON.parse(raw);
+        if (!Array.isArray(queue)) return;
+        const remaining = queue.filter((evt: any) => evt?.user_id !== userId);
+        if (remaining.length === 0) {
+            await AsyncStorage.removeItem(SOS_QUEUE_KEY);
+        } else {
+            await AsyncStorage.setItem(SOS_QUEUE_KEY, JSON.stringify(remaining));
+        }
+    } catch (e) {
+        console.warn('SOS queue user cleanup failed:', e);
+    }
+};
+
 // Queue GPS locations tracked while offline for auto-sync when back online
 const LOCATION_QUEUE_KEY = 'location_offline_queue';
 const LAST_LOCATION_KEY = '@abucay_last_user_location';

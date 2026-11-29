@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     View, Text, StyleSheet, TouchableOpacity, ActivityIndicator,
-    FlatList, Image, Animated, Linking, Vibration, Platform,
+    FlatList, Image, Animated, Linking, Vibration, Platform, DeviceEventEmitter,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { useAlert } from '../context/AlertContext';
@@ -54,6 +55,45 @@ import {
 import { getTrackingStatus, formatFromAgo } from '../utils/tracking';
 import { sendEmergencyPushNotification } from '../services/EmergencyNotificationService';
 import { INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
+import { HomeSetupModal } from '../components/HomeSetupModal';
+import { SOSSafeCheckInModal } from '../components/SOSSafeCheckInModal';
+import {
+    getOwnActiveSOSStatus,
+    recordOwnActiveSOS,
+    resolveOwnActiveSOS,
+    getLastOwnSOSResolvedAt,
+    type ActiveSilentSOSStatus,
+} from '../services/SilentSOSService';
+import {
+    fetchFamilyHomes,
+    cachePeerFamilyHome,
+    syncHomeDwellMap,
+    formatAtHomeDuration,
+    reverseGeocodeCoordinates,
+    HOME_UPDATED_EVENT,
+    type FamilyHomeMarker,
+    type UserHome,
+} from '../services/HomeService';
+import { AddPlaceModal, type PickedPlaceDraft } from '../components/AddPlaceModal';
+import {
+    getSavedPlaces,
+    deleteUserPlace,
+    cachePeerSavedPlaces,
+    getPresetForCategory,
+    PLACES_UPDATED_EVENT,
+    type PlaceCategory,
+    type SavedPlace,
+} from '../services/PlaceService';
+import {
+    evaluateOwnActivityAndNotify,
+    syncAllPlaceDwellMap,
+    getMemberLiveActivityStatus,
+    getMemberActivityMap,
+    recordIncomingMemberActivity,
+    FAMILY_MEMBER_ACTIVITY_EVENT,
+    OWN_ACTIVITY_UPDATED_EVENT,
+    type MemberActivitySnapshot,
+} from '../services/ActivityTelemetryService';
 
 /**
  * Calculates bearing angle in degrees (0-360) from coordinate 1 to coordinate 2.
@@ -85,7 +125,7 @@ export interface ActiveSOSDanger {
 }
 
 export default function FamilyTrackerScreen() {
-    const { user, userProfile } = useAuth();
+    const { user, userProfile, refreshProfile } = useAuth();
     const insets = useSafeAreaInsets();
     const { showAlert, showToast } = useAlert();
     const [myLocation, setMyLocation] = useState<{ lat: number; lng: number } | null>(null);
@@ -131,7 +171,28 @@ export default function FamilyTrackerScreen() {
 
     // Active Emergency SOS alerts for family members in immediate danger
     const [activeSOSAlerts, setActiveSOSAlerts] = useState<ActiveSOSDanger[]>([]);
+    const [familyHomes, setFamilyHomes] = useState<FamilyHomeMarker[]>([]);
+    const [homeDwellMap, setHomeDwellMap] = useState<Record<string, number>>({});
+    const [homeNowTick, setHomeNowTick] = useState<number>(() => Date.now());
+    const [showHomeModal, setShowHomeModal] = useState(false);
+    const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
+    const [placeDwellMap, setPlaceDwellMap] = useState<
+        Record<string, { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number }>
+    >({});
+    const [memberActivityMap, setMemberActivityMap] = useState<Record<string, MemberActivitySnapshot>>({});
+    const [showAddPlaceModal, setShowAddPlaceModal] = useState(false);
+    const [mapPickDraft, setMapPickDraft] = useState<{ category: PlaceCategory; label: string; radiusMeters: number } | null>(null);
+    const [mapCenterCoords, setMapCenterCoords] = useState<{ latitude: number; longitude: number } | null>(null);
+    const [mapPickAddress, setMapPickAddress] = useState<string>('Move map to aim pin...');
+    const [isResolvingPickAddress, setIsResolvingPickAddress] = useState(false);
+    const [pickedDraftForModal, setPickedDraftForModal] = useState<PickedPlaceDraft | null>(null);
+    const isLocalOnlineRef = useRef<boolean>(true);
     const [dismissedSOSIds, setDismissedSOSIds] = useState<string[]>([]);
+    const [ownActiveSOS, setOwnActiveSOS] = useState<ActiveSilentSOSStatus | null>(null);
+    const [showOwnSOSSafeModal, setShowOwnSOSSafeModal] = useState(false);
+    const [isResolvingOwnSOS, setIsResolvingOwnSOS] = useState(false);
+    const ownSOSDismissedVisitRef = useRef(false);
+    const deferOwnSOSModalForAlertRef = useRef(false);
     const dangerBannerAnim = useRef(new Animated.Value(-160)).current;
     const dangerPulseAnim = useRef(new Animated.Value(1)).current;
     const dangerSirenRotate = useRef(new Animated.Value(0)).current;
@@ -304,14 +365,14 @@ export default function FamilyTrackerScreen() {
     });
 
     const [, setTick] = useState(0);
-    // Periodically tick for relative timestamps and poll fresh family locations
+    // Periodically tick for relative timestamps and poll fresh family locations when online
     useEffect(() => {
         const timer = setInterval(() => {
             setTick((t) => t + 1);
-            if (user?.id) {
+            if (user?.id && isLocalOnlineRef.current) {
                 fetchFamilyLocations();
             }
-        }, 15000); // Poll every 15s so changes appear immediately
+        }, 15000); // Poll every 15s when online so changes appear immediately
         return () => clearInterval(timer);
     }, [user?.id]);
 
@@ -546,12 +607,14 @@ export default function FamilyTrackerScreen() {
         // Query initial connection state on mount
         NetInfo.fetch().then((state) => {
             const online = Boolean(state.isConnected && state.isInternetReachable !== false);
+            isLocalOnlineRef.current = online;
             setIsLocalOnline(online);
             wasOnlineRef.current = online;
         });
 
         const unsubscribe = NetInfo.addEventListener(async (state) => {
             const currentlyOnline = Boolean(state.isConnected && state.isInternetReachable !== false);
+            isLocalOnlineRef.current = currentlyOnline;
             setIsLocalOnline(currentlyOnline);
 
             // User was online, and SUDDENLY went offline!
@@ -622,6 +685,201 @@ export default function FamilyTrackerScreen() {
         }).length;
         return activeFamily + (myLocation ? 1 : 0);
     }, [familyLocations, myLocation]);
+
+    const refreshFamilyHomes = React.useCallback(async (peersOverride?: FamilyMember[]) => {
+        if (!user?.id) return;
+        const sourcePeers = peersOverride ?? familyLocations;
+        const peerList = sourcePeers.map((m, idx) => ({
+            memberUserId: m.member_user_id,
+            name: m.name,
+            color: ['#0D9488', '#7C3AED', '#EA580C', '#0284C7', '#D97706'][idx % 5],
+        }));
+        const homes = await fetchFamilyHomes(
+            user.id,
+            userProfile?.name || user?.user_metadata?.name || 'You',
+            peerList
+        );
+        setFamilyHomes(homes);
+    }, [user?.id, userProfile?.name, familyLocations]);
+
+    useEffect(() => {
+        refreshFamilyHomes();
+    }, [refreshFamilyHomes]);
+
+    useEffect(() => {
+        const sub = DeviceEventEmitter.addListener(HOME_UPDATED_EVENT, () => {
+            refreshFamilyHomes();
+        });
+        return () => sub.remove();
+    }, [refreshFamilyHomes]);
+
+    const refreshSavedPlaces = useCallback(async () => {
+        if (!user?.id) {
+            setSavedPlaces([]);
+            return;
+        }
+        const places = await getSavedPlaces(user.id);
+        setSavedPlaces(places);
+    }, [user?.id]);
+
+    useEffect(() => {
+        refreshSavedPlaces();
+        getMemberActivityMap().then(setMemberActivityMap).catch(() => {});
+        const placeSub = DeviceEventEmitter.addListener(PLACES_UPDATED_EVENT, () => {
+            refreshSavedPlaces();
+        });
+        const ownActSub = DeviceEventEmitter.addListener(OWN_ACTIVITY_UPDATED_EVENT, (snap: MemberActivitySnapshot) => {
+            if (!snap?.userId) return;
+            setMemberActivityMap((prev) => ({ ...prev, [snap.userId]: snap }));
+        });
+        const peerActSub = DeviceEventEmitter.addListener(FAMILY_MEMBER_ACTIVITY_EVENT, async (payload: any) => {
+            const nextMap = await recordIncomingMemberActivity(payload).catch(() => null);
+            if (nextMap) setMemberActivityMap(nextMap);
+        });
+        return () => {
+            placeSub.remove();
+            ownActSub.remove();
+            peerActSub.remove();
+        };
+    }, [refreshSavedPlaces]);
+
+    useEffect(() => {
+        if (!mapPickDraft || !mapCenterCoords) return;
+        let cancelled = false;
+        setIsResolvingPickAddress(true);
+        reverseGeocodeCoordinates(mapCenterCoords.latitude, mapCenterCoords.longitude)
+            .then((addr) => {
+                if (!cancelled) {
+                    setMapPickAddress(addr);
+                }
+            })
+            .catch(() => {})
+            .finally(() => {
+                if (!cancelled) setIsResolvingPickAddress(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [mapPickDraft, mapCenterCoords?.latitude, mapCenterCoords?.longitude]);
+
+    const syncOwnActiveSOSOnTracker = useCallback(async (promptIfActive: boolean) => {
+        if (!user?.id) {
+            setOwnActiveSOS(null);
+            setShowOwnSOSSafeModal(false);
+            return;
+        }
+        const status = await getOwnActiveSOSStatus(user.id);
+        setOwnActiveSOS(status);
+        if (status) {
+            setIsMarkedSafe(false);
+            setActiveSOSAlerts((prev) => {
+                if (prev.some((a) => a.userId === user.id)) return prev;
+                return [
+                    {
+                        id: user.id,
+                        userId: user.id,
+                        name: userProfile?.name || 'You',
+                        phone: userProfile?.phone || null,
+                        avatarUrl: userProfile?.avatar_url || null,
+                        lat: status.lat || myLocationRef.current?.lat || 0,
+                        lng: status.lng || myLocationRef.current?.lng || 0,
+                        battery: userBatteryRef.current,
+                        triggeredAt: status.triggeredAt || new Date().toISOString(),
+                        relationship: 'You',
+                    },
+                    ...prev,
+                ];
+            });
+            if (promptIfActive && !ownSOSDismissedVisitRef.current && !deferOwnSOSModalForAlertRef.current) {
+                setShowOwnSOSSafeModal(true);
+            }
+        } else {
+            setShowOwnSOSSafeModal(false);
+            setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== user.id));
+        }
+    }, [user?.id, userProfile?.name, userProfile?.phone, userProfile?.avatar_url]);
+
+    useFocusEffect(
+        useCallback(() => {
+            ownSOSDismissedVisitRef.current = false;
+            syncOwnActiveSOSOnTracker(true);
+        }, [syncOwnActiveSOSOnTracker])
+    );
+
+    useEffect(() => {
+        if (!user?.id) return;
+        const sub = DeviceEventEmitter.addListener('onOwnSOSChanged', (evt: any) => {
+            if (evt?.userId && evt.userId !== user.id) return;
+            if (evt?.active) {
+                ownSOSDismissedVisitRef.current = false;
+                setIsMarkedSafe(false);
+                const status = evt.status || {
+                    active: true,
+                    source: 'manual',
+                    triggeredAt: new Date().toISOString(),
+                    lat: myLocationRef.current?.lat || 0,
+                    lng: myLocationRef.current?.lng || 0,
+                };
+                setOwnActiveSOS(status);
+                setActiveSOSAlerts((prev) => {
+                    if (prev.some((a) => a.userId === user.id)) return prev;
+                    return [
+                        {
+                            id: user.id,
+                            userId: user.id,
+                            name: userProfile?.name || 'You',
+                            phone: userProfile?.phone || null,
+                            avatarUrl: userProfile?.avatar_url || null,
+                            lat: status.lat || myLocationRef.current?.lat || 0,
+                            lng: status.lng || myLocationRef.current?.lng || 0,
+                            battery: userBatteryRef.current,
+                            triggeredAt: status.triggeredAt,
+                            relationship: 'You',
+                        },
+                        ...prev,
+                    ];
+                });
+                if (!deferOwnSOSModalForAlertRef.current) {
+                    setShowOwnSOSSafeModal(true);
+                }
+            } else {
+                setOwnActiveSOS(null);
+                setShowOwnSOSSafeModal(false);
+                setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== user.id));
+                setDismissedSOSIds((prev) => prev.filter((id) => id !== user.id));
+            }
+        });
+        return () => sub.remove();
+    }, [user?.id, userProfile?.name, userProfile?.phone, userProfile?.avatar_url]);
+
+    const handleConfirmSafeFromTracker = async () => {
+        if (isResolvingOwnSOS || !user?.id) return;
+        setIsResolvingOwnSOS(true);
+        try {
+            await resolveOwnActiveSOS({
+                userId: user.id,
+                senderName: userProfile?.name || user?.user_metadata?.name,
+                lat: myLocation?.lat,
+                lng: myLocation?.lng,
+            });
+            setOwnActiveSOS(null);
+            setShowOwnSOSSafeModal(false);
+            setIsMarkedSafe(true);
+            setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== user.id));
+            setDismissedSOSIds((prev) => prev.filter((id) => id !== user.id));
+            showToast({
+                message: '✅ Marked Safe! Danger zone & SOS alert cleared for your family.',
+                type: 'success',
+            });
+        } finally {
+            setIsResolvingOwnSOS(false);
+        }
+    };
+
+    const handleKeepSOSActiveFromTracker = () => {
+        ownSOSDismissedVisitRef.current = true;
+        setShowOwnSOSSafeModal(false);
+    };
 
     useEffect(() => {
         if (!user?.id) return;
@@ -801,6 +1059,20 @@ export default function FamilyTrackerScreen() {
                 if (!payload || !payload.user_id) return;
                 fetchFamilyLocations();
             })
+            .on('broadcast', { event: 'home_updated' }, async ({ payload }) => {
+                if (!payload || !payload.userId) return;
+                if (payload.userId !== user.id) {
+                    await cachePeerFamilyHome(user.id, payload as UserHome);
+                }
+                refreshFamilyHomes();
+            })
+            .on('broadcast', { event: 'places_updated' }, async ({ payload }) => {
+                if (!payload || !payload.user_id || payload.user_id === user.id) return;
+                if (Array.isArray(payload.places)) {
+                    await cachePeerSavedPlaces(user.id, payload.user_id, payload.places);
+                    refreshSavedPlaces();
+                }
+            })
             .on('broadcast', { event: 'checkin_reply' }, ({ payload }) => {
                 if (!payload || !payload.from_user_id) return;
                 fetchFamilyLocations();
@@ -871,6 +1143,16 @@ export default function FamilyTrackerScreen() {
             .on('broadcast', { event: 'sos_resolved' }, ({ payload }) => {
                 if (!payload?.user_id) return;
                 setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== payload.user_id));
+                setDismissedSOSIds((prev) => prev.filter((id) => id !== payload.user_id));
+                if (payload.user_id === user.id) {
+                    setOwnActiveSOS(null);
+                    setShowOwnSOSSafeModal(false);
+                } else if (payload.sender_name) {
+                    showToast({
+                        message: `✅ ${payload.sender_name} confirmed they are safe & okay.`,
+                        type: 'success',
+                    });
+                }
             })
             .on('broadcast', { event: 'member_paired' }, ({ payload }) => {
                 if (!payload) return;
@@ -899,8 +1181,16 @@ export default function FamilyTrackerScreen() {
             }, async (payload) => {
                 const updated = payload.new as any;
                 if (!updated) return;
-                if (updated.status !== 'active') {
-                    setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== updated.user_id));
+                if (updated.status && updated.status !== 'active') {
+                    if (updated.user_id) {
+                        setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== updated.user_id));
+                        if (updated.user_id === user.id) {
+                            setOwnActiveSOS(null);
+                            setShowOwnSOSSafeModal(false);
+                        }
+                    } else {
+                        fetchFamilyLocations();
+                    }
                 }
             })
             .subscribe();
@@ -1059,6 +1349,18 @@ export default function FamilyTrackerScreen() {
                     curLowPower
                 );
 
+                // Detect place arrival/departure (Home, School, Work, etc.) & walking/transportation transitions
+                if (user?.id) {
+                    evaluateOwnActivityAndNotify({
+                        userId: user.id,
+                        senderName: userProfile?.name || user?.user_metadata?.name,
+                        lat: newCoords.lat,
+                        lng: newCoords.lng,
+                        speedMs: curSpeed,
+                        accuracyM: curAcc,
+                    }).catch(() => {});
+                }
+
                 // If in-map turn-by-turn navigation is active, track live route progression
                 setNavigationRoute((currentRoute) => {
                     if (currentRoute) {
@@ -1140,7 +1442,28 @@ export default function FamilyTrackerScreen() {
 
     const fetchFamilyLocations = async () => {
         if (!user) return;
+
+        // Read cached members first so network errors or offline timeouts NEVER wipe members/locations
+        let cachedMembers: any[] = [];
         try {
+            const cachedStr = await AsyncStorage.getItem('@abucay_cached_family_members');
+            if (cachedStr) {
+                const parsed = JSON.parse(cachedStr);
+                if (Array.isArray(parsed)) cachedMembers = parsed;
+            }
+        } catch {}
+
+        try {
+            const net = await NetInfo.fetch().catch(() => null);
+            const currentlyOnline = net ? Boolean(net.isConnected && net.isInternetReachable !== false) : isLocalOnlineRef.current;
+            isLocalOnlineRef.current = currentlyOnline;
+            if (!currentlyOnline) {
+                setFamilyLocations((prev) => (prev.length > 0 ? prev : cachedMembers));
+                const lastTime = await getLastFetchTimestamp();
+                if (lastTime) setLastFetchTimestamp(lastTime);
+                return;
+            }
+
             // 1. Fetch direct family members (added by this user)
             const { data: directMembers, error: memError } = await supabase
                 .from('family_members')
@@ -1148,19 +1471,23 @@ export default function FamilyTrackerScreen() {
                 .eq('user_id', user.id);
 
             if (memError) {
-                console.warn('[FamilyTracker] Fetch direct members error:', memError);
+                console.warn('[FamilyTracker] Fetch direct members error (preserving cache):', memError);
+                setFamilyLocations((prev) => (prev.length > 0 ? prev : cachedMembers));
+                return;
             }
 
             let allRawMembers: any[] = (directMembers as any[]) || [];
 
             // 2. Fetch reciprocal family members (where current user was added by a family member)
+            let revError: any = null;
             try {
-                const { data: reverseMembers } = await supabase
+                const { data: reverseMembers, error: rErr } = await supabase
                     .from('family_members')
                     .select('*, member:users!user_id(id, name, phone, avatar_url, lat, lng, updated_at)')
                     .eq('member_user_id', user.id);
 
-                if (reverseMembers && reverseMembers.length > 0) {
+                revError = rErr;
+                if (!rErr && reverseMembers && reverseMembers.length > 0) {
                     reverseMembers.forEach((rm: any) => {
                         // The linked family contact is the creator of the row (user_id)
                         const exists = allRawMembers.some(
@@ -1179,7 +1506,13 @@ export default function FamilyTrackerScreen() {
                     });
                 }
             } catch (revErr) {
-                // Non-blocking fallback
+                revError = revErr;
+            }
+
+            if (revError) {
+                console.warn('[FamilyTracker] Fetch reciprocal members error (preserving cache):', revError);
+                setFamilyLocations((prev) => (prev.length > 0 ? prev : cachedMembers));
+                return;
             }
 
             // Extract all target user IDs
@@ -1189,6 +1522,7 @@ export default function FamilyTrackerScreen() {
 
             if (memberUserIds.length === 0) {
                 setFamilyLocations([]);
+                AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify([])).catch(() => {});
                 return;
             }
 
@@ -1199,7 +1533,7 @@ export default function FamilyTrackerScreen() {
                 .in('user_id', memberUserIds);
 
             if (locsError) {
-                console.warn('[FamilyTracker] Fetch tracker error:', locsError);
+                console.warn('[FamilyTracker] Fetch tracker error (preserving cached coordinates):', locsError);
             }
 
             // 4. Query users table for fresh live profile name, phone, avatar, lat, lng, updated_at
@@ -1233,16 +1567,20 @@ export default function FamilyTrackerScreen() {
                 // Non-blocking
             }
 
-            // 6. Merge and normalize telemetry & personal info
+            // 6. Merge and normalize telemetry & personal info (preserving cached coordinates if offline/partial failure)
             const merged = allRawMembers.map((m: any) => {
                 const loc = locs?.find((l: any) => l.user_id === m.member_user_id);
                 const liveUser = usersData.find((u: any) => u.id === m.member_user_id) || m.member;
                 const hist = historyMap[m.member_user_id];
+                const prevCached = cachedMembers.find(
+                    (cm: any) =>
+                        (m.member_user_id && cm.member_user_id === m.member_user_id) || cm.id === m.id
+                );
 
-                // Pick the freshest timestamp between tracker and users table
-                let resolvedLat = loc?.lat ?? liveUser?.lat ?? m.lat;
-                let resolvedLng = loc?.lng ?? liveUser?.lng ?? m.lng;
-                let resolvedUpdatedAt = loc?.updated_at || liveUser?.updated_at || m.updated_at;
+                // Pick the freshest timestamp between tracker, users, and prior cache
+                let resolvedLat = loc?.lat ?? liveUser?.lat ?? m.lat ?? prevCached?.lat;
+                let resolvedLng = loc?.lng ?? liveUser?.lng ?? m.lng ?? prevCached?.lng;
+                let resolvedUpdatedAt = loc?.updated_at || liveUser?.updated_at || m.updated_at || prevCached?.updated_at;
 
                 if (loc?.updated_at && liveUser?.updated_at) {
                     const trackerTime = new Date(loc.updated_at).getTime();
@@ -1253,23 +1591,28 @@ export default function FamilyTrackerScreen() {
                         resolvedUpdatedAt = liveUser.updated_at;
                     }
                 }
+                if (prevCached?.lat && prevCached?.lng && (resolvedLat == null || resolvedLng == null)) {
+                    resolvedLat = prevCached.lat;
+                    resolvedLng = prevCached.lng;
+                    resolvedUpdatedAt = prevCached.updated_at || resolvedUpdatedAt;
+                }
 
                 // Battery normalization (guaranteed 0.0 - 1.0 or null)
-                const rawBattery = loc?.battery ?? hist?.battery ?? m.battery ?? null;
+                const rawBattery = loc?.battery ?? hist?.battery ?? m.battery ?? prevCached?.battery ?? null;
                 let resolvedBattery: number | null = null;
                 if (rawBattery != null && rawBattery >= 0) {
                     resolvedBattery = rawBattery > 1 ? rawBattery / 100 : rawBattery;
                 }
 
-                const resolvedAccuracy = loc?.accuracy ?? hist?.accuracy ?? m.accuracy ?? 5;
-                const resolvedSpeed = loc?.speed ?? hist?.speed ?? m.speed ?? 0;
-                const resolvedHeading = loc?.heading ?? hist?.heading ?? m.heading ?? null;
+                const resolvedAccuracy = loc?.accuracy ?? hist?.accuracy ?? m.accuracy ?? prevCached?.accuracy ?? 5;
+                const resolvedSpeed = loc?.speed ?? hist?.speed ?? m.speed ?? prevCached?.speed ?? 0;
+                const resolvedHeading = loc?.heading ?? hist?.heading ?? m.heading ?? prevCached?.heading ?? null;
 
                 return {
                     ...m,
-                    name: liveUser?.name || m.name,
-                    phone: liveUser?.phone || m.phone,
-                    avatar_url: liveUser?.avatar_url || m.avatar_url,
+                    name: liveUser?.name || m.name || prevCached?.name,
+                    phone: liveUser?.phone || m.phone || prevCached?.phone,
+                    avatar_url: liveUser?.avatar_url || m.avatar_url || prevCached?.avatar_url,
                     lat: resolvedLat,
                     lng: resolvedLng,
                     accuracy: resolvedAccuracy,
@@ -1277,12 +1620,13 @@ export default function FamilyTrackerScreen() {
                     battery: resolvedBattery,
                     heading: resolvedHeading,
                     updated_at: resolvedUpdatedAt,
-                    relationship: m.relationship || 'Family',
+                    relationship: m.relationship || prevCached?.relationship || 'Family',
                 };
             });
 
             // 7. Query active emergency SOS events from sos_events table
             try {
+                const lastOwnResolvedAt = await getLastOwnSOSResolvedAt();
                 const { data: activeSosEvents } = await supabase
                     .from('sos_events')
                     .select('*')
@@ -1290,16 +1634,27 @@ export default function FamilyTrackerScreen() {
                     .order('triggered_at', { ascending: false })
                     .limit(5);
 
+                const freshAlerts: ActiveSOSDanger[] = [];
                 if (activeSosEvents && activeSosEvents.length > 0) {
-                    const freshAlerts: ActiveSOSDanger[] = [];
                     activeSosEvents.forEach((evt: any) => {
                         // Ignore active SOS events older than 12 hours (e.g. stale testing events)
+                        const triggeredMs = evt.triggered_at ? new Date(evt.triggered_at).getTime() : 0;
                         if (evt.triggered_at) {
-                            const ageHours = (Date.now() - new Date(evt.triggered_at).getTime()) / (1000 * 60 * 60);
+                            const ageHours = (Date.now() - triggeredMs) / (1000 * 60 * 60);
                             if (ageHours > 12) return;
                         }
 
                         const isSelf = evt.user_id === user.id;
+                        // Never resurrect own SOS if the member already confirmed safe locally
+                        if (isSelf && lastOwnResolvedAt > 0 && triggeredMs <= lastOwnResolvedAt) {
+                            supabase
+                                .from('sos_events')
+                                .update({ status: 'resolved' })
+                                .eq('id', evt.id)
+                                .then(() => {}, () => {});
+                            return;
+                        }
+
                         const matchedMember = merged.find(
                             (m: any) => (m.member_user_id && m.member_user_id === evt.user_id) || m.id === evt.user_id
                         );
@@ -1318,10 +1673,25 @@ export default function FamilyTrackerScreen() {
                             });
                         }
                     });
-                    setActiveSOSAlerts(freshAlerts);
-                } else {
-                    setActiveSOSAlerts([]);
                 }
+
+                // Include own local active SOS even while offline or waiting for DB replication
+                const localOwnSos = await getOwnActiveSOSStatus(user.id);
+                if (localOwnSos && !freshAlerts.some((a) => a.userId === user.id)) {
+                    freshAlerts.unshift({
+                        id: user.id,
+                        userId: user.id,
+                        name: userProfile?.name || 'You',
+                        phone: userProfile?.phone || null,
+                        avatarUrl: userProfile?.avatar_url || null,
+                        lat: localOwnSos.lat || myLocation?.lat || 0,
+                        lng: localOwnSos.lng || myLocation?.lng || 0,
+                        battery: userBattery,
+                        triggeredAt: localOwnSos.triggeredAt || new Date().toISOString(),
+                        relationship: 'You',
+                    });
+                }
+                setActiveSOSAlerts(freshAlerts);
             } catch (sosErr) {
                 // Non-blocking
             }
@@ -1497,10 +1867,97 @@ export default function FamilyTrackerScreen() {
         return list;
     }, [myLocation, user?.id, userProfile, userAccuracy, userSpeed, userBattery, userIsCharging, userLowPowerMode, userHeading, userRouteHistory, sortedFamilyMembers, isMarkedSafe, activeSOSAlerts]);
 
+    useEffect(() => {
+        if (!user?.id) {
+            setHomeDwellMap({});
+            setPlaceDwellMap({});
+            return;
+        }
+        const subjects: Array<{
+            key: string;
+            userId: string;
+            latitude: number;
+            longitude: number;
+            lastUpdated?: string;
+            isSelf?: boolean;
+        }> = [];
+        if (myLocation) {
+            subjects.push({
+                key: user.id,
+                userId: user.id,
+                latitude: myLocation.lat,
+                longitude: myLocation.lng,
+                isSelf: true,
+            });
+        }
+        for (const m of sortedFamilyMembers) {
+            const lat = typeof m.lat === 'string' ? parseFloat(m.lat) : m.lat;
+            const lng = typeof m.lng === 'string' ? parseFloat(m.lng) : m.lng;
+            if (lat && lng && !isNaN(lat) && !isNaN(lng) && m.member_user_id) {
+                subjects.push({
+                    key: m.id,
+                    userId: m.member_user_id,
+                    latitude: lat,
+                    longitude: lng,
+                    lastUpdated: m.updated_at,
+                    isSelf: false,
+                });
+            }
+        }
+        if (familyHomes.length > 0) {
+            syncHomeDwellMap(subjects, familyHomes)
+                .then(setHomeDwellMap)
+                .catch(() => {});
+        } else {
+            setHomeDwellMap({});
+        }
+        syncAllPlaceDwellMap(subjects, familyHomes, savedPlaces, user.id)
+            .then((res) => setPlaceDwellMap(res.dwellMap))
+            .catch(() => {});
+    }, [user?.id, myLocation, sortedFamilyMembers, familyHomes, savedPlaces]);
+
+    useEffect(() => {
+        setHomeNowTick(Date.now());
+        const t = setInterval(() => setHomeNowTick(Date.now()), 30_000);
+        return () => clearInterval(t);
+    }, [homeDwellMap, placeDwellMap, memberActivityMap]);
+
+    const enrichedMembers3D: FamilyMember3D[] = React.useMemo(
+        () =>
+            members3D.map((m) => {
+                const since = homeDwellMap[m.id] ?? null;
+                const placeDwell = placeDwellMap[m.id] ?? null;
+                const activityKey = m.memberUserId || m.id;
+                const recentActivity = memberActivityMap[activityKey] ?? null;
+                const liveStatus = getMemberLiveActivityStatus({
+                    isSOS: m.isSOS,
+                    isOnline: m.isOnline,
+                    updatedAt: m.lastUpdated,
+                    speedMs: m.speed,
+                    homeSinceMs: since,
+                    placeDwell,
+                    recentActivity,
+                    nowMs: homeNowTick,
+                });
+                return {
+                    ...m,
+                    isAtHome: Boolean(since),
+                    atHomeSinceMs: since,
+                    statusKind: liveStatus.kind,
+                    statusLabel: liveStatus.label,
+                    statusSubLabel: liveStatus.subLabel,
+                    badgeKind: liveStatus.badgeKind,
+                    badgeColor: liveStatus.badgeColor,
+                    statusIcon: liveStatus.ioniconName,
+                };
+            }),
+        [members3D, homeDwellMap, placeDwellMap, memberActivityMap, homeNowTick]
+    );
+
     const selectedMember3D = React.useMemo(() => {
         if (!selectedMemberId) return null;
-        return members3D.find((m) => m.id === selectedMemberId || m.memberUserId === selectedMemberId) || null;
-    }, [selectedMemberId, members3D]);
+        return enrichedMembers3D.find((m) => m.id === selectedMemberId || m.memberUserId === selectedMemberId) || null;
+    }, [selectedMemberId, enrichedMembers3D]);
 
     // Live Auto-Reroute: Dynamically re-sync route if the target family member is moving
     useEffect(() => {
@@ -1877,6 +2334,16 @@ export default function FamilyTrackerScreen() {
                 status: 'active',
             };
 
+            deferOwnSOSModalForAlertRef.current = true;
+            setIsMarkedSafe(false);
+            const activeStatus = await recordOwnActiveSOS(user.id, {
+                source: 'manual',
+                triggeredAt: event.triggered_at,
+                lat: myLocation?.lat,
+                lng: myLocation?.lng,
+            });
+            setOwnActiveSOS(activeStatus);
+
             try {
                 const { error } = await supabase.from('sos_events').insert(event);
                 if (myLocation) {
@@ -2003,10 +2470,20 @@ export default function FamilyTrackerScreen() {
                             battery: userBattery,
                         }),
                     }] : []),
-                    { text: 'OK', style: 'cancel' },
+                    {
+                        text: 'OK',
+                        style: 'cancel',
+                        onPress: () => {
+                            deferOwnSOSModalForAlertRef.current = false;
+                            if (!ownSOSDismissedVisitRef.current) {
+                                setShowOwnSOSSafeModal(true);
+                            }
+                        },
+                    },
                 ],
             });
         } finally {
+            deferOwnSOSModalForAlertRef.current = false;
             // Re-enable trigger after 5 seconds to prevent spam
             setTimeout(() => {
                 isTriggeringSOSRef.current = false;
@@ -2015,26 +2492,28 @@ export default function FamilyTrackerScreen() {
     };
 
     const handleMarkSafe = async () => {
-        const nextState = !isMarkedSafe;
+        const isSelfCurrentlyInSOS = Boolean(
+            user?.id && activeSOSAlerts.some((a) => a.userId === user.id)
+        );
+        const nextState = isSelfCurrentlyInSOS ? true : !isMarkedSafe;
         setIsMarkedSafe(nextState);
 
         if (nextState) {
-            setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== user?.id));
-            try {
-                if (user?.id) {
-                    await supabase.from('sos_events').update({ status: 'resolved' }).eq('user_id', user.id).eq('status', 'active');
-                    await supabase.channel('family-broadcast').send({
-                        type: 'broadcast',
-                        event: 'sos_resolved',
-                        payload: { user_id: user.id },
-                    });
-                }
-            } catch (e) {
-                console.warn('[MarkSafe] Resolve SOS error:', e);
+            if (isSelfCurrentlyInSOS && user?.id) {
+                await resolveOwnActiveSOS({
+                    userId: user.id,
+                    senderName: userProfile?.name || user?.user_metadata?.name,
+                    lat: myLocation?.lat,
+                    lng: myLocation?.lng,
+                });
+                setOwnActiveSOS(null);
+                setShowOwnSOSSafeModal(false);
             }
+            setActiveSOSAlerts((prev) => prev.filter((a) => a.userId !== user?.id));
+            setDismissedSOSIds((prev) => prev.filter((id) => id !== user?.id));
         }
 
-        if (myLocation && user?.id) {
+        if (myLocation && user?.id && !nextState) {
             try {
                 await supabase.from('tracker').upsert({
                     user_id: user.id,
@@ -2048,7 +2527,9 @@ export default function FamilyTrackerScreen() {
         }
 
         showToast({
-            message: nextState
+            message: isSelfCurrentlyInSOS
+                ? '✅ Marked Safe! Danger zone & SOS alert cleared for your family.'
+                : nextState
                 ? 'Reassurance badge posted to your family map.'
                 : 'Safe status updated.',
             type: 'success',
@@ -2154,37 +2635,50 @@ export default function FamilyTrackerScreen() {
                             <Text style={styles.dangerActionBtnLocateText}>Locate</Text>
                         </TouchableOpacity>
 
-                        <TouchableOpacity
-                            style={styles.dangerActionBtnRoute}
-                            activeOpacity={0.85}
-                            onPress={() => {
-                                if (visibleSOSAlert.lat && visibleSOSAlert.lng) {
-                                    startTurnByTurnNavigation(
-                                        { latitude: visibleSOSAlert.lat, longitude: visibleSOSAlert.lng },
-                                        visibleSOSAlert.name,
-                                        visibleSOSAlert.userId
-                                    );
-                                }
-                            }}
-                        >
-                            <Ionicons name="navigate" size={16} color="#DC2626" />
-                            <Text style={styles.dangerActionBtnRouteText}>Rescue Route</Text>
-                        </TouchableOpacity>
-
-                        {visibleSOSAlert.phone ? (
+                        {visibleSOSAlert.relationship === 'You' ? (
                             <TouchableOpacity
-                                style={styles.dangerActionBtnCall}
-                                activeOpacity={0.8}
-                                onPress={() => {
-                                    if (visibleSOSAlert.phone) {
-                                        Linking.openURL(`tel:${visibleSOSAlert.phone}`);
-                                    }
-                                }}
+                                style={styles.dangerActionBtnSafe}
+                                activeOpacity={0.85}
+                                onPress={() => setShowOwnSOSSafeModal(true)}
                             >
-                                <Ionicons name="call" size={16} color="#FFFFFF" />
-                                <Text style={styles.dangerActionBtnCallText}>Call</Text>
+                                <Ionicons name="shield-checkmark" size={16} color="#FFFFFF" />
+                                <Text style={styles.dangerActionBtnSafeText}>I'm Safe</Text>
                             </TouchableOpacity>
-                        ) : null}
+                        ) : (
+                            <>
+                                <TouchableOpacity
+                                    style={styles.dangerActionBtnRoute}
+                                    activeOpacity={0.85}
+                                    onPress={() => {
+                                        if (visibleSOSAlert.lat && visibleSOSAlert.lng) {
+                                            startTurnByTurnNavigation(
+                                                { latitude: visibleSOSAlert.lat, longitude: visibleSOSAlert.lng },
+                                                visibleSOSAlert.name,
+                                                visibleSOSAlert.userId
+                                            );
+                                        }
+                                    }}
+                                >
+                                    <Ionicons name="navigate" size={16} color="#DC2626" />
+                                    <Text style={styles.dangerActionBtnRouteText}>Rescue Route</Text>
+                                </TouchableOpacity>
+
+                                {visibleSOSAlert.phone ? (
+                                    <TouchableOpacity
+                                        style={styles.dangerActionBtnCall}
+                                        activeOpacity={0.8}
+                                        onPress={() => {
+                                            if (visibleSOSAlert.phone) {
+                                                Linking.openURL(`tel:${visibleSOSAlert.phone}`);
+                                            }
+                                        }}
+                                    >
+                                        <Ionicons name="call" size={16} color="#FFFFFF" />
+                                        <Text style={styles.dangerActionBtnCallText}>Call</Text>
+                                    </TouchableOpacity>
+                                ) : null}
+                            </>
+                        )}
                     </View>
                 </Animated.View>
             )}
@@ -2207,7 +2701,75 @@ export default function FamilyTrackerScreen() {
             ) : (
                 <FamilyMap3D
                     ref={mapRef}
-                    members={members3D}
+                    members={enrichedMembers3D}
+                    familyHomes={familyHomes}
+                    savedPlaces={savedPlaces}
+                    onPressHome={(home) => {
+                        const myNameOrLabel = home.isSelf ? 'My Home' : home.label;
+                        const addrText = home.address || `${home.latitude.toFixed(5)}, ${home.longitude.toFixed(5)}`;
+                        const buttons: any[] = [
+                            { text: 'Close', style: 'cancel' },
+                        ];
+                        if (home.isSelf) {
+                            buttons.push({
+                                text: 'Change Home',
+                                onPress: () => setShowHomeModal(true),
+                            });
+                        }
+                        if (myLocation && (!home.isSelf || calculateDistanceMeters(myLocation.lat, myLocation.lng, home.latitude, home.longitude) > 40)) {
+                            buttons.push({
+                                text: 'Directions',
+                                onPress: () =>
+                                    startTurnByTurnNavigation(
+                                        { latitude: home.latitude, longitude: home.longitude },
+                                        myNameOrLabel,
+                                        `home-${home.userId}`
+                                    ),
+                            });
+                        }
+                        showAlert({
+                            title: `🏠 ${myNameOrLabel}`,
+                            message: addrText,
+                            type: 'info',
+                            buttons,
+                        });
+                    }}
+                    onPressPlace={(place) => {
+                        const buttons: any[] = [
+                            { text: 'Close', style: 'cancel' },
+                        ];
+                        if (user?.id) {
+                            buttons.push({
+                                text: 'Delete',
+                                style: 'destructive',
+                                onPress: async () => {
+                                    await deleteUserPlace(user.id, place.id);
+                                    refreshSavedPlaces();
+                                    showToast({ message: `Removed ${place.label}`, type: 'info' });
+                                },
+                            });
+                        }
+                        if (myLocation) {
+                            buttons.push({
+                                text: 'Directions',
+                                onPress: () =>
+                                    startTurnByTurnNavigation(
+                                        { latitude: place.latitude, longitude: place.longitude },
+                                        place.label,
+                                        `place-${place.id}`
+                                    ),
+                            });
+                        }
+                        showAlert({
+                            title: place.label,
+                            message: place.address || `${place.latitude.toFixed(5)}, ${place.longitude.toFixed(5)}`,
+                            type: 'info',
+                            buttons,
+                        });
+                    }}
+                    onCameraCenterChange={(lat, lng) => {
+                        setMapCenterCoords({ latitude: lat, longitude: lng });
+                    }}
                     selectedMemberId={selectedMemberId}
                     navigationRoute={navigationRoute}
                     onSelectMember={(m) => {
@@ -2533,26 +3095,53 @@ export default function FamilyTrackerScreen() {
                                             </View>
                                         ) : null}
 
-                                        {/* Live Activity & Speed Indicator (From ... ago) */}
-                                        <View style={[
-                                            styles.statusPill,
-                                            isMemberInSOS
-                                                ? styles.statusPillSOS
-                                                : { backgroundColor: isLocalOnline ? (status.color + '18') : '#F1F5F9' }
-                                        ]}>
-                                            <View style={[styles.statusMiniDot, { backgroundColor: isMemberInSOS ? '#DC2626' : isLocalOnline ? status.color : '#94A3B8' }]} />
-                                            <Text style={[styles.statusPillText, isMemberInSOS ? styles.statusPillTextSOS : { color: isLocalOnline ? status.color : '#64748B' }]} numberOfLines={1}>
-                                                {isMemberInSOS
-                                                    ? 'IN DANGER'
-                                                    : !isLocalOnline
-                                                    ? status.fromAgo
-                                                    : speedKmh
-                                                    ? `${speedKmh} km/h`
-                                                    : status.isActive
-                                                    ? 'Active'
-                                                    : status.fromAgo}
-                                            </Text>
-                                        </View>
+                                        {/* Live Activity with Premium Icon Badge (Place, Walking, Transport, SOS, Online/Offline) */}
+                                        {(() => {
+                                            const atHomeSince = homeDwellMap[item.id] ?? null;
+                                            const placeDwell = placeDwellMap[item.id] ?? null;
+                                            const recentActivity = memberActivityMap[item.member_user_id || item.id] ?? null;
+                                            const cardStatus = getMemberLiveActivityStatus({
+                                                isSOS: isMemberInSOS,
+                                                isOnline: isLocalOnline ? status.isActive : false,
+                                                updatedAt: item.updated_at,
+                                                speedMs: item.speed,
+                                                homeSinceMs: atHomeSince,
+                                                placeDwell,
+                                                recentActivity,
+                                                nowMs: homeNowTick,
+                                            });
+                                            return (
+                                                <View
+                                                    style={[
+                                                        styles.statusPill,
+                                                        isMemberInSOS
+                                                            ? styles.statusPillSOS
+                                                            : {
+                                                                backgroundColor: `${cardStatus.badgeColor}18`,
+                                                                borderColor: `${cardStatus.badgeColor}45`,
+                                                                borderWidth: 1,
+                                                            },
+                                                    ]}
+                                                >
+                                                    <Ionicons
+                                                        name={cardStatus.ioniconName as any}
+                                                        size={10}
+                                                        color={cardStatus.badgeColor}
+                                                    />
+                                                    <Text
+                                                        style={[
+                                                            styles.statusPillText,
+                                                            isMemberInSOS
+                                                                ? styles.statusPillTextSOS
+                                                                : { color: cardStatus.badgeColor },
+                                                        ]}
+                                                        numberOfLines={1}
+                                                    >
+                                                        {cardStatus.label}
+                                                    </Text>
+                                                </View>
+                                            );
+                                        })()}
                                     </TouchableOpacity>
                                 );
                             }}
@@ -2577,6 +3166,132 @@ export default function FamilyTrackerScreen() {
                 )}
             </Animated.View>
 
+            {/* Floating Home & Add Place Chips */}
+            {!visibleSOSAlert && !mapPickDraft && (
+                <View
+                    style={[
+                        styles.topLeftChipsRow,
+                        { top: insets.top + (isLocalOnline ? 14 : 52) },
+                    ]}
+                >
+                    <TouchableOpacity
+                        style={styles.floatingHomeChipInline}
+                        activeOpacity={0.85}
+                        onPress={() => {
+                            const myHome = familyHomes.find((h) => h.isSelf);
+                            if (myHome) {
+                                mapRef.current?.flyTo({
+                                    center: [myHome.longitude, myHome.latitude],
+                                    zoom: 18,
+                                    duration: 900,
+                                });
+                            } else {
+                                setShowHomeModal(true);
+                            }
+                        }}
+                        onLongPress={() => setShowHomeModal(true)}
+                    >
+                        <Ionicons name="home" size={14} color="#FFFFFF" />
+                        <Text style={styles.floatingHomeText}>
+                            {familyHomes.some((h) => h.isSelf) ? 'Home' : 'Set Home'}
+                        </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                        style={styles.floatingAddChip}
+                        activeOpacity={0.85}
+                        onPress={() => {
+                            setPickedDraftForModal(null);
+                            setShowAddPlaceModal(true);
+                        }}
+                    >
+                        <Ionicons name="add-circle" size={16} color="#FFFFFF" />
+                        <Text style={styles.floatingHomeText}>Add</Text>
+                    </TouchableOpacity>
+                </View>
+            )}
+
+            {/* Interactive Locate-on-Map Pin Drop Overlay */}
+            {mapPickDraft && (
+                <>
+                    <View
+                        style={[
+                            styles.mapPickTopBanner,
+                            { top: insets.top + (isLocalOnline ? 12 : 52) },
+                        ]}
+                    >
+                        <View style={styles.mapPickBannerLeft}>
+                            <Ionicons name="pin" size={18} color="#FFFFFF" />
+                            <Text style={styles.mapPickBannerTitle} numberOfLines={1}>
+                                Move map to place {mapPickDraft.label}
+                            </Text>
+                        </View>
+                        <TouchableOpacity
+                            style={styles.mapPickCancelBtn}
+                            onPress={() => {
+                                setMapPickDraft(null);
+                                setShowAddPlaceModal(true);
+                            }}
+                        >
+                            <Text style={styles.mapPickCancelText}>Cancel</Text>
+                        </TouchableOpacity>
+                    </View>
+
+                    <View pointerEvents="none" style={styles.centerCrosshairWrap}>
+                        <View style={styles.centerCrosshairPin}>
+                            <Ionicons
+                                name={getPresetForCategory(mapPickDraft.category).icon as any}
+                                size={20}
+                                color="#FFFFFF"
+                            />
+                        </View>
+                        <View style={styles.centerCrosshairTip} />
+                        <View style={styles.centerCrosshairShadow} />
+                    </View>
+
+                    <View
+                        style={[
+                            styles.mapPickBottomCard,
+                            { bottom: Math.max(insets.bottom, 14) + 12 },
+                        ]}
+                    >
+                        <Text style={styles.mapPickAddrLabel}>SELECTED LOCATION</Text>
+                        <Text style={styles.mapPickAddrText} numberOfLines={2}>
+                            {isResolvingPickAddress ? 'Resolving address...' : mapPickAddress}
+                        </Text>
+                        {mapCenterCoords && (
+                            <Text style={styles.mapPickCoordsText}>
+                                {mapCenterCoords.latitude.toFixed(5)}, {mapCenterCoords.longitude.toFixed(5)}
+                            </Text>
+                        )}
+                        <TouchableOpacity
+                            style={[
+                                styles.mapPickConfirmBtn,
+                                { backgroundColor: getPresetForCategory(mapPickDraft.category).color },
+                            ]}
+                            activeOpacity={0.85}
+                            onPress={() => {
+                                const coords = mapCenterCoords || (myLocation ? { latitude: myLocation.lat, longitude: myLocation.lng } : { latitude: 14.7275, longitude: 120.5378 });
+                                const draft = mapPickDraft;
+                                setMapPickDraft(null);
+                                setPickedDraftForModal({
+                                    category: draft.category,
+                                    label: draft.label,
+                                    radiusMeters: draft.radiusMeters,
+                                    latitude: coords.latitude,
+                                    longitude: coords.longitude,
+                                    address: mapPickAddress,
+                                });
+                                setShowAddPlaceModal(true);
+                            }}
+                        >
+                            <Ionicons name="checkmark-circle" size={19} color="#FFFFFF" />
+                            <Text style={styles.mapPickConfirmText}>Use This Location</Text>
+                        </TouchableOpacity>
+                    </View>
+                </>
+            )}
+
             {/* Live Weather Radar & Forecast HUD (Mounted above bottom sheet so it's NEVER blocked by family list!) */}
             {isWeatherVisible && (
                 <WeatherHUD
@@ -2593,6 +3308,93 @@ export default function FamilyTrackerScreen() {
                     bottomOffset={isCollapsed ? Math.max(insets.bottom, 16) + 72 : cardHeight + 8}
                 />
             )}
+
+            {user?.id && (
+                <HomeSetupModal
+                    visible={showHomeModal}
+                    userId={user.id}
+                    ownerName={userProfile?.name || user?.user_metadata?.name || 'You'}
+                    existingHome={(() => {
+                        const h = familyHomes.find((item) => item.isSelf);
+                        if (!h) return null;
+                        return {
+                            userId: h.userId,
+                            ownerName: h.ownerName,
+                            latitude: h.latitude,
+                            longitude: h.longitude,
+                            address: h.address || '',
+                            label: h.label,
+                            radiusMeters: h.radiusMeters,
+                            updatedAt: new Date().toISOString(),
+                        };
+                    })()}
+                    onSaved={() => {
+                        setShowHomeModal(false);
+                        refreshFamilyHomes();
+                        refreshProfile().catch(() => {});
+                        showToast({ message: 'Home location saved & shared with family!', type: 'success' });
+                    }}
+                    onClose={() => setShowHomeModal(false)}
+                />
+            )}
+
+            {user?.id && (
+                <AddPlaceModal
+                    visible={showAddPlaceModal}
+                    userId={user.id}
+                    ownerName={userProfile?.name || user?.user_metadata?.name || 'You'}
+                    savedPlaces={savedPlaces}
+                    pickedDraft={pickedDraftForModal}
+                    onStartMapPick={({ category, label, radiusMeters, initialLat, initialLng }) => {
+                        setShowAddPlaceModal(false);
+                        setPickedDraftForModal(null);
+                        collapseCard();
+                        const targetLat = initialLat ?? myLocation?.lat ?? 14.7275;
+                        const targetLng = initialLng ?? myLocation?.lng ?? 120.5378;
+                        setMapCenterCoords({ latitude: targetLat, longitude: targetLng });
+                        setMapPickDraft({ category, label, radiusMeters });
+                        mapRef.current?.flyTo({
+                            center: [targetLng, targetLat],
+                            zoom: 18,
+                            duration: 700,
+                        });
+                    }}
+                    onFocusPlace={(place) => {
+                        mapRef.current?.flyTo({
+                            center: [place.longitude, place.latitude],
+                            zoom: 18,
+                            duration: 900,
+                        });
+                    }}
+                    onSaved={(place) => {
+                        setShowAddPlaceModal(false);
+                        setPickedDraftForModal(null);
+                        refreshSavedPlaces();
+                        refreshFamilyHomes();
+                        mapRef.current?.flyTo({
+                            center: [place.longitude, place.latitude],
+                            zoom: 18,
+                            duration: 900,
+                        });
+                        showToast({ message: `Saved ${place.label} on map!`, type: 'success' });
+                    }}
+                    onPlacesChanged={() => {
+                        refreshSavedPlaces();
+                    }}
+                    onClose={() => {
+                        setShowAddPlaceModal(false);
+                        setPickedDraftForModal(null);
+                    }}
+                />
+            )}
+
+            <SOSSafeCheckInModal
+                visible={showOwnSOSSafeModal && (Boolean(ownActiveSOS) || activeSOSAlerts.some((a) => a.userId === user?.id))}
+                sosStatus={ownActiveSOS}
+                isResolving={isResolvingOwnSOS}
+                onConfirmSafe={handleConfirmSafeFromTracker}
+                onKeepSOSActive={handleKeepSOSActiveFromTracker}
+            />
         </View>
     );
 }
@@ -2630,6 +3432,41 @@ const styles = StyleSheet.create({
         color: '#FFFFFF',
         fontSize: 11,
         fontWeight: '700',
+    },
+    floatingHomeChip: {
+        position: 'absolute',
+        left: 16,
+        zIndex: 40,
+        backgroundColor: 'rgba(79, 70, 229, 0.92)',
+        borderRadius: 20,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        shadowColor: '#0F172A',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.25,
+        shadowRadius: 6,
+        elevation: 6,
+        borderWidth: 1,
+        borderColor: 'rgba(255,255,255,0.28)',
+    },
+    floatingHomeText: {
+        color: '#FFFFFF',
+        fontSize: 12,
+        fontWeight: '800',
+    },
+    atHomeStatusPill: {
+        backgroundColor: '#EEF2FF',
+        borderWidth: 1,
+        borderColor: '#C7D2FE',
+        maxWidth: 86,
+    },
+    atHomeStatusText: {
+        color: '#312E81',
+        fontSize: 9.5,
+        fontWeight: '800',
     },
     header: {
         backgroundColor: Colors.tracker,
@@ -3151,6 +3988,192 @@ const styles = StyleSheet.create({
         color: '#FFFFFF',
         fontSize: 13,
         fontWeight: '700',
+    },
+    dangerActionBtnSafe: {
+        flex: 1.5,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 6,
+        backgroundColor: '#16A34A',
+        paddingVertical: 10,
+        paddingHorizontal: 14,
+        borderRadius: BorderRadius.md,
+        shadowColor: '#000',
+        shadowOpacity: 0.2,
+        shadowRadius: 4,
+        elevation: 3,
+    },
+    dangerActionBtnSafeText: {
+        color: '#FFFFFF',
+        fontSize: 13,
+        fontWeight: '800',
+    },
+    topLeftChipsRow: {
+        position: 'absolute',
+        left: 16,
+        zIndex: 9990,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+    },
+    floatingHomeChipInline: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        backgroundColor: '#4F46E5',
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 999,
+        borderWidth: 1.5,
+        borderColor: 'rgba(255,255,255,0.45)',
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.28,
+        shadowRadius: 6,
+        elevation: 6,
+    },
+    floatingAddChip: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+        backgroundColor: '#0D1F4E',
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 999,
+        borderWidth: 1.5,
+        borderColor: 'rgba(255,255,255,0.45)',
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.28,
+        shadowRadius: 6,
+        elevation: 6,
+    },
+    mapPickTopBanner: {
+        position: 'absolute',
+        left: 16,
+        right: 16,
+        zIndex: 10020,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        backgroundColor: '#0D1F4EEE',
+        borderRadius: 16,
+        paddingHorizontal: 14,
+        paddingVertical: 11,
+        borderWidth: 1,
+        borderColor: 'rgba(255,255,255,0.2)',
+    },
+    mapPickBannerLeft: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        flex: 1,
+        marginRight: 10,
+    },
+    mapPickBannerTitle: {
+        color: '#FFFFFF',
+        fontSize: 13.5,
+        fontWeight: '800',
+    },
+    mapPickCancelBtn: {
+        backgroundColor: 'rgba(255,255,255,0.16)',
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 999,
+    },
+    mapPickCancelText: {
+        color: '#FFFFFF',
+        fontSize: 12,
+        fontWeight: '700',
+    },
+    centerCrosshairWrap: {
+        position: 'absolute',
+        top: '50%',
+        left: '50%',
+        marginLeft: -22,
+        marginTop: -54,
+        alignItems: 'center',
+        zIndex: 10010,
+    },
+    centerCrosshairPin: {
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        backgroundColor: '#4F46E5',
+        borderWidth: 3,
+        borderColor: '#FFFFFF',
+        alignItems: 'center',
+        justifyContent: 'center',
+        shadowColor: '#0F172A',
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.35,
+        shadowRadius: 8,
+        elevation: 10,
+    },
+    centerCrosshairTip: {
+        width: 0,
+        height: 0,
+        borderLeftWidth: 7,
+        borderRightWidth: 7,
+        borderTopWidth: 10,
+        borderLeftColor: 'transparent',
+        borderRightColor: 'transparent',
+        borderTopColor: '#4F46E5',
+        marginTop: -2,
+    },
+    centerCrosshairShadow: {
+        width: 12,
+        height: 5,
+        borderRadius: 6,
+        backgroundColor: 'rgba(15, 23, 42, 0.35)',
+        marginTop: 1,
+    },
+    mapPickBottomCard: {
+        position: 'absolute',
+        left: 16,
+        right: 16,
+        zIndex: 10020,
+        backgroundColor: '#FFFFFF',
+        borderRadius: 22,
+        padding: 16,
+        shadowColor: '#0F172A',
+        shadowOffset: { width: 0, height: 6 },
+        shadowOpacity: 0.22,
+        shadowRadius: 16,
+        elevation: 14,
+    },
+    mapPickAddrLabel: {
+        fontSize: 10.5,
+        fontWeight: '800',
+        color: '#64748B',
+        letterSpacing: 0.7,
+        marginBottom: 4,
+    },
+    mapPickAddrText: {
+        fontSize: 14.5,
+        fontWeight: '700',
+        color: '#0F172A',
+        lineHeight: 20,
+    },
+    mapPickCoordsText: {
+        fontSize: 11.5,
+        color: '#64748B',
+        marginTop: 3,
+        marginBottom: 12,
+    },
+    mapPickConfirmBtn: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 8,
+        paddingVertical: 13,
+        borderRadius: 14,
+    },
+    mapPickConfirmText: {
+        color: '#FFFFFF',
+        fontSize: 14.5,
+        fontWeight: '800',
     },
     memberCardSOS: {
         borderColor: '#DC2626',

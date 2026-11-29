@@ -7,6 +7,11 @@ export type UserProfile = {
     push_token?: string;
     lat?: number;
     lng?: number;
+    home_lat?: number | null;
+    home_lng?: number | null;
+    home_address?: string | null;
+    home_label?: string | null;
+    home_updated_at?: string | null;
     updated_at?: string;
 };
 

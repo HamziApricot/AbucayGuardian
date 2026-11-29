@@ -7,6 +7,8 @@ import { getTrackingStatus } from '../utils/tracking';
 import { fetchAndCacheSafetyPOIs, INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
 import { Colors } from '../constants/theme';
 import type { FamilyMember3D, FamilyMap3DHandle, FamilyMap3DProps } from './FamilyMap3D';
+import { formatAtHomeDuration } from '../services/HomeService';
+import { MapLayerPickerModal, type MapLayerMode } from './MapLayerPickerModal';
 import { WindParticleOverlay } from './WindParticleOverlay';
 import { WeatherHUD, type WeatherDisplayMode } from './WeatherHUD';
 import {
@@ -286,11 +288,20 @@ const AnimatedFamilyMarker: React.FC<{
     member.isSOS,
   ]);
 
+  const isBadgeOpen = isBadgeVisible || Boolean(member.isAtHome && !isSOS) || Boolean(member.statusLabel);
+  const atHomeLabel =
+    member.isAtHome && !isSOS
+      ? formatAtHomeDuration(member.atHomeSinceMs ?? Date.now())
+      : null;
+  const displayStatusLabel = member.statusLabel || atHomeLabel;
+  const statusAccent = member.badgeColor || (member.isAtHome ? '#4F46E5' : markerColor);
+  const statusIonicon = member.statusIcon || (member.isAtHome ? 'home' : 'checkmark-circle');
+
   return (
     <Marker
       coordinate={{ latitude: member.latitude, longitude: member.longitude }}
       anchor={{ x: 0.5, y: 0.5 }}
-      zIndex={isSOS ? 999 : isSelf ? 200 : isTarget ? 199 : isSelected ? 180 : 150}
+      zIndex={isSOS ? 999 : isSelf ? 400 : isTarget ? 380 : isSelected ? 350 : 300}
       onPress={onPress}
       tracksViewChanges={tracksViewChanges}
     >
@@ -306,68 +317,55 @@ const AnimatedFamilyMarker: React.FC<{
           },
         ]}
       >
-        {/* Animated Info Pill (Crisp White Name Box with smooth spring in & out) */}
-        {isBadgeVisible && (
-          <Animated.View
+        {/* Animated Info Pill (Crisp White Name Box or At-Home Dialogue) */}
+        {isBadgeOpen && (
+          <View
             style={[
               styles.infoBadge,
               styles.infoBadgeSelected,
-              { borderLeftColor: isSOS ? '#DC2626' : markerColor, borderLeftWidth: 3.5 },
+              { borderLeftColor: isSOS ? '#DC2626' : member.isAtHome ? '#4F46E5' : markerColor, borderLeftWidth: 3.5 },
               isSOS && styles.infoBadgeDanger,
-              {
-                opacity: badgeAnim,
-                transform: [
-                  {
-                    scale: badgeAnim.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [0.35, 1],
-                    }),
-                  },
-                  {
-                    translateY: badgeAnim.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [12, 0],
-                    }),
-                  },
-                ],
-              },
             ]}
           >
-            <View style={styles.markerTitleRow}>
-              <View style={[styles.markerTitleDot, { backgroundColor: isSOS ? '#DC2626' : markerColor }]} />
-              <Text style={[styles.memberName, isSOS && styles.memberNameDanger]} numberOfLines={1}>
-                {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
-              </Text>
-            </View>
-            <Text style={[styles.metaText, isSOS && styles.metaTextDanger]}>
-              {isSOS
-                ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-                : isSelf
-                ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                : status.isActive
-                  ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                  : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
-            </Text>
-          </Animated.View>
+            {isBadgeVisible ? (
+              <>
+                <View style={styles.markerTitleRow}>
+                  <View style={[styles.markerTitleDot, { backgroundColor: isSOS ? '#DC2626' : markerColor }]} />
+                  <Text style={[styles.memberName, isSOS && styles.memberNameDanger]} numberOfLines={1}>
+                    {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
+                  </Text>
+                </View>
+                {displayStatusLabel && !isSOS && (
+                  <View style={styles.atHomePillRow}>
+                    <Ionicons name={statusIonicon as any} size={10} color={statusAccent} />
+                    <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
+                  </View>
+                )}
+                <Text style={[styles.metaText, isSOS && styles.metaTextDanger]}>
+                  {isSOS
+                    ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
+                    : isSelf
+                    ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                    : status.isActive
+                      ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                      : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
+                </Text>
+              </>
+            ) : (
+              <View style={styles.atHomePillRow}>
+                <Ionicons name={statusIonicon as any} size={11} color={statusAccent} />
+                <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
+              </View>
+            )}
+          </View>
         )}
 
-        {/* Downward Pointer Triangle with matching smooth animation */}
-        {isBadgeVisible && (
-          <Animated.View
+        {/* Downward Pointer Triangle */}
+        {isBadgeOpen && (
+          <View
             style={[
               styles.nameBoxPointer,
               isSOS && styles.nameBoxPointerDanger,
-              {
-                opacity: badgeAnim,
-                transform: [
-                  {
-                    scale: badgeAnim.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [0.35, 1],
-                    }),
-                  },
-                ],
-              },
             ]}
           />
         )}
@@ -401,6 +399,11 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
   (
     {
       members,
+      familyHomes = [],
+      onPressHome,
+      savedPlaces = [],
+      onPressPlace,
+      onCameraCenterChange,
       selectedMemberId: propSelectedId,
       onSelectMember,
       onCancelFocus,
@@ -421,7 +424,9 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
   ) => {
     const mapRef = useRef<any>(null);
     const isMarkerTappedRef = useRef(false);
-    const [mapType, setMapType] = useState<'standard' | 'satellite' | 'hybrid'>('standard');
+    const [mapMode, setMapMode] = useState<MapLayerMode>('auto');
+    const [showLayerMenu, setShowLayerMenu] = useState(false);
+    const [isAutoSatellite, setIsAutoSatellite] = useState<boolean>(false);
     const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
       members[0]?.id ?? null
     );
@@ -638,31 +643,17 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
       },
     }), [members, onSelectMember]);
 
-    const cycleMapType = () => {
-      onMapInteraction?.();
-      setMapType((prev) => (prev === 'standard' ? 'hybrid' : prev === 'hybrid' ? 'satellite' : 'standard'));
-    };
-
-    const recenterToUser = () => {
-      onMapInteraction?.();
-      setInternalSelectedId(null);
-      const target = members[0];
-      if (target) {
-        mapRef.current?.animateToRegion({
-          latitude: target.latitude,
-          longitude: target.longitude,
-          latitudeDelta: 0.015,
-          longitudeDelta: 0.015,
-        }, 850);
-      }
-    };
+    const effectiveMapType =
+      mapMode === 'satellite' || (mapMode === 'auto' && isAutoSatellite)
+        ? 'hybrid'
+        : 'standard';
 
     return (
       <View style={styles.container} onTouchStart={() => onMapInteraction?.()}>
         <MapView
           ref={mapRef}
           style={styles.map}
-          mapType={mapType}
+          mapType={effectiveMapType}
           initialRegion={{
             latitude: centerLat,
             longitude: centerLng,
@@ -672,7 +663,25 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
           onPanDrag={() => onMapInteraction?.()}
           onPress={handleMapPress}
           onRegionChange={() => setIsCameraMoving(true)}
-          onRegionChangeComplete={() => setIsCameraMoving(false)}
+          onRegionChangeComplete={(region: any) => {
+            setIsCameraMoving(false);
+            if (
+              typeof region?.latitude === 'number' &&
+              typeof region?.longitude === 'number' &&
+              Number.isFinite(region.latitude) &&
+              Number.isFinite(region.longitude)
+            ) {
+              onCameraCenterChange?.(region.latitude, region.longitude);
+            }
+            if (region?.longitudeDelta && region.longitudeDelta > 0) {
+              const approxZoom = Math.log(360 / region.longitudeDelta) / Math.LN2;
+              setIsAutoSatellite((prev) => {
+                if (!prev && approxZoom >= 17.4) return true;
+                if (prev && approxZoom < 17.0) return false;
+                return prev;
+              });
+            }
+          }}
           showsCompass={false}
           showsMyLocationButton={false}
         >
@@ -771,6 +780,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                   key={`poi-${id}`}
                   coordinate={{ latitude: lat, longitude: lon }}
                   anchor={{ x: 0.5, y: 0.5 }}
+                  zIndex={20}
                   tracksViewChanges={false}
                   onPress={() => {
                     isMarkerTappedRef.current = true;
@@ -891,6 +901,106 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
               </React.Fragment>
             );
           })}
+
+          {/* 4. Shared Family Home Markers */}
+          {familyHomes.map((home) => {
+            const color = home.color || (home.isSelf ? '#4F46E5' : '#0D9488');
+            return (
+              <React.Fragment key={`expo-home-${home.userId}`}>
+                <Circle
+                  center={{ latitude: home.latitude, longitude: home.longitude }}
+                  radius={home.radiusMeters ?? 85}
+                  fillColor={home.isSelf ? 'rgba(79, 70, 229, 0.12)' : 'rgba(13, 148, 136, 0.12)'}
+                  strokeColor={color}
+                  strokeWidth={1.5}
+                  zIndex={85}
+                />
+                <Marker
+                  coordinate={{ latitude: home.latitude, longitude: home.longitude }}
+                  anchor={{ x: 0.5, y: 1 }}
+                  zIndex={90}
+                  tracksViewChanges={false}
+                  onPress={() => {
+                    if (onPressHome) {
+                      onPressHome(home);
+                    } else {
+                      Alert.alert(
+                        `🏠 ${home.label}`,
+                        home.address || `${home.latitude.toFixed(5)}, ${home.longitude.toFixed(5)}`
+                      );
+                    }
+                  }}
+                >
+                  <View style={styles.homePinWrap}>
+                    <View style={[styles.homeBadgeCircle, { borderColor: color, backgroundColor: color }]}>
+                      <Ionicons name="home" size={14} color="#FFFFFF" />
+                    </View>
+                    <View style={[styles.homeLabelPill, { borderColor: color }]}>
+                      <Text style={styles.homeLabelText} numberOfLines={1}>
+                        {home.label}
+                      </Text>
+                    </View>
+                  </View>
+                </Marker>
+              </React.Fragment>
+            );
+          })}
+
+          {/* 5. User Saved Places (School, Work, Hospital, etc.) */}
+          {savedPlaces.map((place) => {
+            const color = place.color || '#7C3AED';
+            const iconName =
+              place.category === 'school'
+                ? 'school'
+                : place.category === 'work'
+                ? 'briefcase'
+                : place.category === 'hospital'
+                ? 'medkit'
+                : place.category === 'church'
+                ? 'business'
+                : place.category === 'home'
+                ? 'home'
+                : 'bookmark';
+            return (
+              <React.Fragment key={`expo-place-${place.id}`}>
+                <Circle
+                  center={{ latitude: place.latitude, longitude: place.longitude }}
+                  radius={place.radiusMeters ?? 85}
+                  fillColor={`${color}1F`}
+                  strokeColor={color}
+                  strokeWidth={1.5}
+                  zIndex={82}
+                />
+                <Marker
+                  coordinate={{ latitude: place.latitude, longitude: place.longitude }}
+                  anchor={{ x: 0.5, y: 1 }}
+                  zIndex={88}
+                  tracksViewChanges={false}
+                  onPress={() => {
+                    if (onPressPlace) {
+                      onPressPlace(place);
+                    } else {
+                      Alert.alert(
+                        place.label,
+                        place.address || `${place.latitude.toFixed(5)}, ${place.longitude.toFixed(5)}`
+                      );
+                    }
+                  }}
+                >
+                  <View style={styles.homePinWrap}>
+                    <View style={[styles.homeBadgeCircle, { borderColor: color, backgroundColor: color }]}>
+                      <Ionicons name={iconName as any} size={14} color="#FFFFFF" />
+                    </View>
+                    <View style={[styles.homeLabelPill, { borderColor: color }]}>
+                      <Text style={styles.homeLabelText} numberOfLines={1}>
+                        {place.label}
+                      </Text>
+                    </View>
+                  </View>
+                </Marker>
+              </React.Fragment>
+            );
+          })}
         </MapView>
 
         {/* Animated Wind Particle Streamlines Overlay (Windy Signature Look) */}
@@ -908,18 +1018,33 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
         <View style={styles.controlsPanel}>
           <TouchableOpacity
             style={styles.controlButton}
-            onPress={recenterToUser}
+            onPress={() => {
+              onMapInteraction?.();
+              setInternalSelectedId(null);
+              const target = members[0];
+              if (target) {
+                mapRef.current?.animateToRegion({
+                  latitude: target.latitude,
+                  longitude: target.longitude,
+                  latitudeDelta: 0.015,
+                  longitudeDelta: 0.015,
+                }, 850);
+              }
+            }}
             activeOpacity={0.8}
           >
             <Ionicons name="locate" size={20} color="#FFFFFF" />
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={styles.controlButton}
-            onPress={cycleMapType}
+            style={[styles.controlButton, (showLayerMenu || effectiveMapType === 'hybrid') && styles.controlButtonActive]}
+            onPress={() => {
+              onMapInteraction?.();
+              setShowLayerMenu(true);
+            }}
             activeOpacity={0.8}
           >
-            <Ionicons name="layers" size={20} color="#FFFFFF" />
+            <Ionicons name="layers" size={20} color={effectiveMapType === 'hybrid' ? '#38BDF8' : '#FFFFFF'} />
           </TouchableOpacity>
 
           {/* Live Weather / Radar & Wind Particles Toggle */}
@@ -983,6 +1108,14 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
             ))}
           </View>
         )}
+
+        <MapLayerPickerModal
+          visible={showLayerMenu}
+          selectedMode={mapMode}
+          isAutoSatelliteActive={isAutoSatellite}
+          onSelectMode={setMapMode}
+          onClose={() => setShowLayerMenu(false)}
+        />
       </View>
     );
   }
@@ -1181,6 +1314,39 @@ const styles = StyleSheet.create({
   metaTextDanger: {
     color: '#B91C1C',
     fontWeight: '700',
+  },
+  homePinWrap: { alignItems: 'center' },
+  homeBadgeCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    borderWidth: 2.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  homeLabelPill: {
+    marginTop: 2,
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 8,
+    borderWidth: 1.5,
+  },
+  homeLabelText: {
+    color: '#0F172A',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  atHomePillRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 2,
+  },
+  atHomePillText: {
+    color: '#312E81',
+    fontSize: 10,
+    fontWeight: '800',
   },
 });
 

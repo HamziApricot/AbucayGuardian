@@ -15,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Colors, Spacing, BorderRadius } from '../constants/theme';
 import type { FamilyMember3D } from './FamilyMap3D';
 import { formatFromAgo } from '../utils/tracking';
+import { formatAtHomeDuration } from '../services/HomeService';
 
 interface FamilyActionSheetProps {
   member: FamilyMember3D & {
@@ -174,6 +175,38 @@ export const FamilyActionSheet: React.FC<FamilyActionSheetProps> = ({
                   : `Offline • Last known ${formatFromAgo(member.lastUpdated)}`}
               </Text>
             </View>
+            {(member.statusLabel || (member.isAtHome && !member.isSOS)) && !member.isSOS && (
+              <View
+                style={[
+                  styles.atHomeBannerPill,
+                  member.badgeColor
+                    ? { backgroundColor: `${member.badgeColor}14`, borderColor: `${member.badgeColor}44` }
+                    : undefined,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.atHomeBannerIcon,
+                    member.badgeColor ? { backgroundColor: member.badgeColor } : undefined,
+                  ]}
+                >
+                  <Ionicons
+                    name={(member.statusIcon || 'home') as any}
+                    size={11}
+                    color="#FFFFFF"
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.atHomeBannerText,
+                    member.badgeColor ? { color: member.badgeColor } : undefined,
+                  ]}
+                >
+                  {member.statusLabel || formatAtHomeDuration(member.atHomeSinceMs ?? Date.now())}
+                  {member.statusSubLabel ? ` • ${member.statusSubLabel}` : ''}
+                </Text>
+              </View>
+            )}
           </View>
         </View>
 
@@ -642,6 +675,32 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '800',
     color: '#FFFFFF',
+  },
+  atHomeBannerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    backgroundColor: '#EEF2FF',
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 10,
+    marginTop: 5,
+  },
+  atHomeBannerIcon: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#4F46E5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  atHomeBannerText: {
+    color: '#312E81',
+    fontSize: 11.5,
+    fontWeight: '800',
   },
   /* 3-Column Action Grid */
   actionGrid: {

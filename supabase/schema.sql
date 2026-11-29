@@ -16,9 +16,19 @@ create table if not exists public.users (
   push_token text,
   lat double precision,
   lng double precision,
+  home_lat double precision,
+  home_lng double precision,
+  home_address text,
+  home_label text,
+  home_updated_at timestamptz,
   updated_at timestamptz default now()
 );
 alter table public.users add column if not exists push_token text;
+alter table public.users add column if not exists home_lat double precision;
+alter table public.users add column if not exists home_lng double precision;
+alter table public.users add column if not exists home_address text;
+alter table public.users add column if not exists home_label text;
+alter table public.users add column if not exists home_updated_at timestamptz;
 alter table public.users enable row level security;
 drop policy if exists "Users can view own profile" on public.users;
 drop policy if exists "Users can view profiles" on public.users;
@@ -165,6 +175,13 @@ begin
     where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'sos_events'
   ) then
     alter publication supabase_realtime add table public.sos_events;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables 
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'users'
+  ) then
+    alter publication supabase_realtime add table public.users;
   end if;
 end $$;
 

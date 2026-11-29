@@ -31,6 +31,12 @@ import {
 import { checkForAppUpdate, getCurrentAppVersion } from '../services/AppUpdateService';
 import { CrashDetectionSettingsModal } from '../components/CrashDetectionSettingsModal';
 import { getCrashDetectionEnabled } from '../services/CrashDetectionService';
+import { HomeSetupModal } from '../components/HomeSetupModal';
+import {
+    getSavedUserHome,
+    HOME_UPDATED_EVENT,
+    type UserHome,
+} from '../services/HomeService';
 
 export default function ProfileScreen() {
     const { userProfile, user, signOut, refreshProfile } = useAuth();
@@ -41,6 +47,8 @@ export default function ProfileScreen() {
     const [showPermissionsModal, setShowPermissionsModal] = useState(false);
     const [showCovertModal, setShowCovertModal] = useState(false);
     const [showCrashModal, setShowCrashModal] = useState(false);
+    const [showHomeModal, setShowHomeModal] = useState(false);
+    const [myHome, setMyHome] = useState<UserHome | null>(null);
     const [crashEnabled, setCrashEnabled] = useState(true);
     const [speechEnabled, setSpeechEnabled] = useState(true);
     const [name, setName] = useState(userProfile?.name ?? '');
@@ -48,7 +56,7 @@ export default function ProfileScreen() {
     const [phone, setPhone] = useState(userProfile?.phone ?? '');
     const [saving, setSaving] = useState(false);
     const [uploadingAvatar, setUploadingAvatar] = useState(false);
-    const [appVersion, setAppVersion] = useState('2.3.0');
+    const [appVersion, setAppVersion] = useState('3.0.0');
     const [checkingUpdate, setCheckingUpdate] = useState(false);
 
     // TextBee SMS Gateway Settings State
@@ -74,7 +82,16 @@ export default function ProfileScreen() {
             if (v?.versionName) setAppVersion(v.versionName);
         }).catch(() => {});
         getCrashDetectionEnabled().then(setCrashEnabled).catch(() => {});
-    }, []);
+        if (user?.id) {
+            getSavedUserHome(user.id).then(setMyHome).catch(() => {});
+        }
+        const homeSub = DeviceEventEmitter.addListener(HOME_UPDATED_EVENT, (updated: UserHome) => {
+            if (updated?.userId === user?.id) {
+                setMyHome(updated);
+            }
+        });
+        return () => homeSub.remove();
+    }, [user?.id]);
 
     const handleSaveTextBee = async () => {
         setSavingTb(true);
@@ -506,6 +523,28 @@ export default function ProfileScreen() {
 
                     <View style={{ height: 12 }} />
 
+                    {/* My Home Location */}
+                    <TouchableOpacity
+                        style={styles.permissionActionRow}
+                        onPress={() => setShowHomeModal(true)}
+                        activeOpacity={0.7}
+                    >
+                        <View style={styles.permissionLeft}>
+                            <View style={[styles.infoIcon, { backgroundColor: '#4F46E515' }]}>
+                                <Ionicons name="home-outline" size={18} color="#4F46E5" />
+                            </View>
+                            <View style={{ flex: 1, paddingRight: 8 }}>
+                                <Text style={styles.infoLabel}>My Home Location</Text>
+                                <Text style={styles.permissionSub} numberOfLines={2}>
+                                    {myHome?.address || 'Not set • Tap to set via GPS or address search'}
+                                </Text>
+                            </View>
+                        </View>
+                        <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
+                    </TouchableOpacity>
+
+                    <View style={{ height: 12 }} />
+
                     {/* Car Crash Detection */}
                     <TouchableOpacity
                         style={styles.permissionActionRow}
@@ -787,6 +826,23 @@ export default function ProfileScreen() {
                 }}
                 onOpenPermissions={() => setShowPermissionsModal(true)}
             />
+
+            {/* Home Setup / Update Modal */}
+            {user?.id && (
+                <HomeSetupModal
+                    visible={showHomeModal}
+                    userId={user.id}
+                    ownerName={userProfile?.name || user?.user_metadata?.name || 'You'}
+                    existingHome={myHome}
+                    onSaved={(saved) => {
+                        setMyHome(saved);
+                        setShowHomeModal(false);
+                        refreshProfile().catch(() => {});
+                        showToast({ message: 'Home location saved & shared with family!', type: 'success' });
+                    }}
+                    onClose={() => setShowHomeModal(false)}
+                />
+            )}
         </ScrollView>
     );
 }
