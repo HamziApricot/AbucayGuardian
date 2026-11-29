@@ -48,7 +48,7 @@ export default function ProfileScreen() {
     const [phone, setPhone] = useState(userProfile?.phone ?? '');
     const [saving, setSaving] = useState(false);
     const [uploadingAvatar, setUploadingAvatar] = useState(false);
-    const [appVersion, setAppVersion] = useState('2.0.0');
+    const [appVersion, setAppVersion] = useState('2.3.0');
     const [checkingUpdate, setCheckingUpdate] = useState(false);
 
     // TextBee SMS Gateway Settings State

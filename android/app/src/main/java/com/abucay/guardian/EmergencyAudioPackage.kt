@@ -12,7 +12,8 @@ class EmergencyAudioPackage : ReactPackage {
             DirectSMSModule(reactContext),
             CovertSOSModule(reactContext),
             AppUpdaterModule(reactContext),
-            CrashDetectionModule(reactContext)
+            CrashDetectionModule(reactContext),
+            MarkerBitmapModule(reactContext)
         )
     }
 

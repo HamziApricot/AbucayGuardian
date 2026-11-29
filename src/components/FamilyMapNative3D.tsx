@@ -1,7 +1,6 @@
-import React, { useRef, useState, useEffect, useMemo, useCallback, useImperativeHandle, forwardRef } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, Alert } from 'react-native';
+import React, { useRef, useState, useEffect, useMemo, useImperativeHandle, forwardRef } from 'react';
+import { StyleSheet, View, Text, TouchableOpacity, Alert, NativeModules } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { HeadingBeamSvg, AvatarPinHub, BatteryPinStack } from './MarkerVisuals';
 import { getTrackingStatus } from '../utils/tracking';
 import { fetchAndCacheSafetyPOIs, INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
 import type { FamilyMember3D, FamilyMap3DHandle, FamilyMap3DProps } from './FamilyMap3D';
@@ -24,6 +23,14 @@ const getMapLibre = () => {
     return null;
   }
 };
+
+const isValidCoord = (lng: unknown, lat: unknown): lng is number =>
+  typeof lng === 'number' &&
+  typeof lat === 'number' &&
+  Number.isFinite(lng) &&
+  Number.isFinite(lat) &&
+  Math.abs(lng) <= 180 &&
+  Math.abs(lat) <= 90;
 
 const SAFETY_ICONS = {
   school: require('../../assets/icons/school-pin.png'),
@@ -56,7 +63,7 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
       lat + 0.08,
       lng + 0.08,
     ];
-    fetchAndCacheSafetyPOIs(bbox).then(setSafetyGeoJSON);
+    fetchAndCacheSafetyPOIs(bbox).then(setSafetyGeoJSON).catch(() => {});
   }, [centerLat, centerLng]);
 
   return (
@@ -69,7 +76,9 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
         clusterRadius={40}
         clusterMaxZoom={14}
         onPress={(event: any) => {
-          const feature = event.features?.[0];
+          event?.stopPropagation?.();
+          const features = event?.nativeEvent?.features ?? event?.features;
+          const feature = features?.[0];
           if (!feature) return;
           const props = feature.properties;
           if (props?.cluster) return;
@@ -81,10 +90,7 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
             props?.phone ? `Emergency Contact: ${props.phone}` : null,
           ].filter(Boolean).join('\n');
 
-          Alert.alert(
-            props?.name ?? 'Safety Location',
-            details
-          );
+          Alert.alert(props?.name ?? 'Safety Location', details);
         }}
       >
         <Layer
@@ -170,92 +176,73 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
   );
 };
 
-const AnimatedNativeMarker: React.FC<{
-  member: FamilyMember3D;
-  isSelected: boolean;
-  isSelf: boolean;
-  isTarget: boolean;
-  isNavigating: boolean;
-  markerColor: string;
-  statusColor: string;
-  status: any;
-  onPress: () => void;
-  Annotation: any;
-  isViewAnnotation: boolean;
-  mapBearing?: number;
-}> = ({
-  member,
-  isSelected,
-  isSelf,
-  isTarget,
-  isNavigating,
-  markerColor,
-  statusColor,
-  status,
-  onPress,
-  Annotation,
-  isViewAnnotation,
-  mapBearing = 0,
-}) => {
-  const annotationRef = useRef<any>(null);
+/**
+ * Generates an approximate geodesic polygon around [lng, lat] in meters
+ * so ground danger zones scale with map distance rather than marker screen size.
+ */
+function createGeodesicCirclePolygon(
+  lng: number,
+  lat: number,
+  radiusMeters: number,
+  steps: number = 48
+): GeoJSON.Polygon {
+  const latRad = (lat * Math.PI) / 180;
+  const dLat = radiusMeters / 111320;
+  const dLng = radiusMeters / (111320 * Math.max(0.01, Math.cos(latRad)));
+  const ring: number[][] = [];
+  for (let i = 0; i <= steps; i++) {
+    const angle = (i / steps) * 2 * Math.PI;
+    ring.push([lng + dLng * Math.cos(angle), lat + dLat * Math.sin(angle)]);
+  }
+  return { type: 'Polygon', coordinates: [ring] };
+}
+
+interface MarkerBitmapNative {
+  renderMemberPin: (params: {
+    memberId: string;
+    avatarUrl: string | null;
+    initials: string;
+    isSelf: boolean;
+    isSOS: boolean;
+    isSelected: boolean;
+    ringColor: string;
+    statusColor: string;
+    batteryPct: number | null;
+    batteryColor: string;
+    isCharging: boolean;
+  }) => Promise<{ iconId: string; uri: string; scale: number; hasAvatar: boolean; inStyle?: boolean }>;
+  renderCompassBeam: (
+    colorHex: string
+  ) => Promise<{ iconId: string; uri: string; scale: number; inStyle?: boolean }>;
+  syncCachedIcons: (iconIds: string[]) => Promise<number>;
+}
+
+const NativeMarkerBitmap = NativeModules?.MarkerBitmap as MarkerBitmapNative | undefined;
+
+function getMemberVisualSpec(
+  member: FamilyMember3D,
+  activeSelectedId: string | null,
+  navigationRoute?: FamilyMap3DProps['navigationRoute']
+) {
+  const isSelf = member.relationship === 'You';
+  const isTarget = Boolean(
+    navigationRoute &&
+      (member.id === navigationRoute.targetMemberId || member.name === navigationRoute.label)
+  );
+  const isNavigating = Boolean(navigationRoute);
+  const isSelected = member.id === activeSelectedId || isTarget || (isNavigating && isSelf);
   const isSOS = Boolean(member.isSOS);
+  const status = getTrackingStatus(member.lastUpdated, true);
+  const statusColor = isSOS ? '#DC2626' : member.speed > 1 ? '#22C55E' : status.color;
+  const markerColor = isSelf ? '#2563EB' : isTarget ? '#10B981' : (member.color || '#2176AE');
   const effectiveMarkerColor = isSOS ? '#DC2626' : markerColor;
-  const effectiveStatusColor = isSOS ? '#DC2626' : statusColor;
   const ringColor = isSOS ? '#DC2626' : isSelf && isNavigating ? '#2563EB' : effectiveMarkerColor;
   const beamColor = isSOS ? '#EF4444' : isSelf ? '#2563EB' : effectiveMarkerColor;
-  const safeGradId = useMemo(
-    () => (member.id || 'member').replace(/[^a-zA-Z0-9_-]/g, '') || 'member',
-    [member.id]
-  );
 
-  // Smoothly glide coordinate updates while keeping MapLibre OpenGL anchor locked 1:1 on pan/zoom
-  const [displayLngLat, setDisplayLngLat] = useState<[number, number]>([
-    member.longitude,
-    member.latitude,
-  ]);
-  const currentLngLatRef = useRef<[number, number]>([member.longitude, member.latitude]);
-
-  useEffect(() => {
-    const startLng = currentLngLatRef.current[0];
-    const startLat = currentLngLatRef.current[1];
-    const targetLng = member.longitude;
-    const targetLat = member.latitude;
-
-    const dLng = targetLng - startLng;
-    const dLat = targetLat - startLat;
-    if (Math.abs(dLng) < 1e-7 && Math.abs(dLat) < 1e-7) return;
-
-    // Snap immediately across very large teleports (> ~5 km)
-    if (Math.abs(dLng) > 0.05 || Math.abs(dLat) > 0.05) {
-      currentLngLatRef.current = [targetLng, targetLat];
-      setDisplayLngLat([targetLng, targetLat]);
-      return;
-    }
-
-    let rafId = 0;
-    const startMs = Date.now();
-    const durationMs = 420;
-
-    const step = () => {
-      const t = Math.min(1, (Date.now() - startMs) / durationMs);
-      const eased = 1 - Math.pow(1 - t, 3);
-      const next: [number, number] = [startLng + dLng * eased, startLat + dLat * eased];
-      currentLngLatRef.current = next;
-      setDisplayLngLat(next);
-      if (t < 1) {
-        rafId = requestAnimationFrame(step);
-      }
-    };
-    rafId = requestAnimationFrame(step);
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [member.longitude, member.latitude]);
-
+  const rawBattery = Number(member.batteryLevel);
   const batteryPct =
-    member.batteryLevel != null && member.batteryLevel >= 0
-      ? Math.round(member.batteryLevel > 1 ? member.batteryLevel : member.batteryLevel * 100)
+    member.batteryLevel != null && Number.isFinite(rawBattery) && rawBattery >= 0
+      ? Math.min(100, Math.max(0, Math.round(rawBattery > 1 ? rawBattery : rawBattery * 100)))
       : null;
   const isCharging = Boolean(member.isCharging);
   const batteryColor = isCharging
@@ -275,126 +262,234 @@ const AnimatedNativeMarker: React.FC<{
     ? 'Fair'
     : 'Good';
 
-  const quantizedHeading =
-    member.heading != null && !isNaN(member.heading)
-      ? Math.round((((member.heading - mapBearing + 360) % 360) / 2)) * 2
-      : null;
+  const initials =
+    (member.name || '?')
+      .trim()
+      .split(/\s+/)
+      .map((part) => part[0] || '')
+      .join('')
+      .slice(0, 2)
+      .toUpperCase() || '?';
 
-  const isBadgeVisible = isSelected || isSOS;
-  const pinScale = isSOS ? 1.12 : isSelected ? 1.06 : 1;
-
-  const triggerBitmapRefresh = useCallback(() => {
-    if (!isViewAnnotation || typeof annotationRef.current?.refresh !== 'function') return;
-    requestAnimationFrame(() => {
-      annotationRef.current?.refresh?.();
-    });
-  }, [isViewAnnotation]);
-
-  // Re-rasterize MapLibre OpenGL bitmap whenever visual marker state or image updates
-  useEffect(() => {
-    if (!isViewAnnotation) return;
-    triggerBitmapRefresh();
-    const settleTimer = setTimeout(triggerBitmapRefresh, 90);
-    return () => clearTimeout(settleTimer);
-  }, [
-    isViewAnnotation,
-    triggerBitmapRefresh,
-    isBadgeVisible,
+  return {
+    isSelf,
+    isTarget,
     isSelected,
     isSOS,
-    isSelf,
-    isNavigating,
-    markerColor,
+    status,
     statusColor,
+    markerColor,
+    effectiveMarkerColor,
+    ringColor,
+    beamColor,
     batteryPct,
     isCharging,
+    batteryColor,
+    batteryHealthStr,
+    initials,
+  };
+}
+
+/**
+ * Interpolates live GPS updates over 420ms so markers glide cleanly on location fixes
+ * while OpenGL SymbolLayer keeps pan/zoom/rotation locked 1:1 to the map surface.
+ */
+function useSmoothMemberCoordinates(members: FamilyMember3D[]): Record<string, [number, number]> {
+  const [coords, setCoords] = useState<Record<string, [number, number]>>(() => {
+    const initial: Record<string, [number, number]> = {};
+    for (const m of members) {
+      if (isValidCoord(m.longitude, m.latitude)) {
+        initial[m.id] = [m.longitude, m.latitude];
+      }
+    }
+    return initial;
+  });
+  const currentRef = useRef<Record<string, [number, number]>>({});
+  const animRef = useRef<
+    Record<string, { startLng: number; startLat: number; targetLng: number; targetLat: number; startMs: number }>
+  >({});
+  const rafRef = useRef<number>(0);
+
+  useEffect(() => {
+    const now = Date.now();
+    let needsImmediateSync = false;
+    let hasActiveTween = false;
+
+    for (const m of members) {
+      if (!isValidCoord(m.longitude, m.latitude)) continue;
+      const existing = currentRef.current[m.id];
+      const targetLng = m.longitude;
+      const targetLat = m.latitude;
+
+      if (!existing) {
+        currentRef.current[m.id] = [targetLng, targetLat];
+        needsImmediateSync = true;
+        continue;
+      }
+
+      const dLng = targetLng - existing[0];
+      const dLat = targetLat - existing[1];
+      if (Math.abs(dLng) < 1e-7 && Math.abs(dLat) < 1e-7) continue;
+
+      if (Math.abs(dLng) > 0.05 || Math.abs(dLat) > 0.05) {
+        delete animRef.current[m.id];
+        currentRef.current[m.id] = [targetLng, targetLat];
+        needsImmediateSync = true;
+      } else {
+        animRef.current[m.id] = {
+          startLng: existing[0],
+          startLat: existing[1],
+          targetLng,
+          targetLat,
+          startMs: now,
+        };
+        hasActiveTween = true;
+      }
+    }
+
+    if (needsImmediateSync) {
+      setCoords({ ...currentRef.current });
+    }
+
+    if (!hasActiveTween && Object.keys(animRef.current).length === 0) {
+      return;
+    }
+
+    const durationMs = 420;
+    const tick = () => {
+      const tNow = Date.now();
+      let stillAnimating = false;
+      const entries = Object.entries(animRef.current);
+
+      for (const [id, anim] of entries) {
+        const progress = Math.min(1, (tNow - anim.startMs) / durationMs);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        currentRef.current[id] = [
+          anim.startLng + (anim.targetLng - anim.startLng) * eased,
+          anim.startLat + (anim.targetLat - anim.startLat) * eased,
+        ];
+        if (progress < 1) {
+          stillAnimating = true;
+        } else {
+          delete animRef.current[id];
+        }
+      }
+
+      setCoords({ ...currentRef.current });
+      if (stillAnimating) {
+        rafRef.current = requestAnimationFrame(tick);
+      } else {
+        rafRef.current = 0;
+      }
+    };
+
+    if (!rafRef.current) {
+      rafRef.current = requestAnimationFrame(tick);
+    }
+
+    return () => {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
+    };
+  }, [members]);
+
+  return coords;
+}
+
+/**
+ * Text-only ViewAnnotation callout (zero <Image> children, guarded by positive onLayout
+ * dimensions and ready styleLoadedTick to prevent Frame-0 Android bitmap snapshot crashes).
+ */
+const MemberCalloutAnnotation: React.FC<{
+  member: FamilyMember3D;
+  lngLat: [number, number];
+  spec: ReturnType<typeof getMemberVisualSpec>;
+  onPress: () => void;
+  Annotation: any;
+  isViewAnnotation: boolean;
+  styleLoadedTick: number;
+}> = ({ member, lngLat, spec, onPress, Annotation, isViewAnnotation, styleLoadedTick }) => {
+  const annotationRef = useRef<any>(null);
+  const [hasLayout, setHasLayout] = useState(false);
+  const { isSOS, isSelf, isTarget, markerColor, effectiveMarkerColor, batteryPct, isCharging, batteryHealthStr, status } = spec;
+
+  useEffect(() => {
+    if (!isViewAnnotation || !hasLayout || styleLoadedTick === 0) return;
+    const timerId = setTimeout(() => {
+      try {
+        annotationRef.current?.refresh?.();
+      } catch {
+        // Ignore transient refresh errors during map unmount or style switch
+      }
+    }, 80);
+    return () => {
+      clearTimeout(timerId);
+    };
+  }, [
+    isViewAnnotation,
+    hasLayout,
+    styleLoadedTick,
+    isSOS,
+    isSelf,
+    isTarget,
     member.name,
-    member.avatarUrl,
-    quantizedHeading,
     member.speed,
+    member.accuracy,
+    batteryPct,
+    isCharging,
+    status.isActive,
+    status.fromAgo,
   ]);
 
   return (
     <Annotation
       ref={isViewAnnotation ? annotationRef : undefined}
-      key={member.id}
-      id={`marker-${member.id}`}
-      lngLat={displayLngLat}
+      id={`callout-${member.id}`}
+      lngLat={lngLat}
       anchor="bottom"
-      offset={isViewAnnotation ? [0, 10] : undefined}
+      offset={[0, batteryPct !== null ? -86 : -72]}
       onPress={onPress}
     >
-      <View collapsable={false} style={styles.markerContainer}>
-        {isBadgeVisible && (
-          <View
-            style={[
-              styles.infoBadge,
-              styles.infoBadgeSelected,
-              { borderLeftColor: isSOS ? '#DC2626' : markerColor, borderLeftWidth: 3.5 },
-            ]}
-          >
-            <View style={styles.markerTitleRow}>
-              <View style={[styles.markerTitleDot, { backgroundColor: effectiveMarkerColor }]} />
-              <Text style={[styles.memberName, isSOS && { color: '#DC2626', fontWeight: '800' }]} numberOfLines={1}>
-                {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
-              </Text>
-            </View>
-            <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
-              {isSOS
-                ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-                : isSelf
-                ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                : status.isActive
-                  ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                  : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
+      <View
+        collapsable={false}
+        style={styles.markerContainer}
+        onLayout={(e) => {
+          const { width, height } = e.nativeEvent.layout;
+          if (width > 0 && height > 0 && !hasLayout) {
+            setHasLayout(true);
+          }
+        }}
+      >
+        <View
+          style={[
+            styles.infoBadge,
+            styles.infoBadgeSelected,
+            { borderLeftColor: isSOS ? '#DC2626' : markerColor, borderLeftWidth: 3.5 },
+          ]}
+        >
+          <View style={styles.markerTitleRow}>
+            <View style={[styles.markerTitleDot, { backgroundColor: effectiveMarkerColor }]} />
+            <Text style={[styles.memberName, isSOS && { color: '#DC2626', fontWeight: '800' }]} numberOfLines={1}>
+              {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
             </Text>
           </View>
-        )}
-        {isBadgeVisible && (
-          <View
-            style={[
-              styles.nameBoxPointer,
-              isSOS && { borderTopColor: '#DC2626' },
-            ]}
-          />
-        )}
-
-        {/* Centered Marker Hub: Compass Beam and Porcelain-Bezel Profile Photo */}
-        <View style={styles.avatarAnchor}>
-          {quantizedHeading !== null && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.headingContainer,
-                {
-                  transform: [{ rotate: `${quantizedHeading}deg` }],
-                },
-              ]}
-            >
-              <HeadingBeamSvg color={beamColor} gradientId={`heading-beam-${safeGradId}`} />
-            </View>
-          )}
-
-          <AvatarPinHub
-            avatarUrl={member.avatarUrl}
-            name={member.name}
-            isSelf={isSelf}
-            isSOS={isSOS}
-            isSelected={isSelected}
-            ringColor={ringColor}
-            statusColor={effectiveStatusColor}
-            avatarScale={pinScale}
-            onImageLoad={triggerBitmapRefresh}
-          />
+          <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
+            {isSOS
+              ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
+              : isSelf
+              ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+              : status.isActive
+                ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
+          </Text>
         </View>
-
-        {/* Bottom Stack: Live Battery Pill + Curved Teardrop Pin Tip */}
-        <BatteryPinStack
-          batteryPct={batteryPct}
-          isCharging={isCharging}
-          batteryColor={batteryColor}
-          ringColor={ringColor}
-          marginTop={batteryPct !== null ? -43 : -40}
+        <View
+          style={[
+            styles.nameBoxPointer,
+            isSOS && { borderTopColor: '#DC2626' },
+          ]}
         />
       </View>
     </Annotation>
@@ -426,14 +521,13 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const MapLibre = useMemo(() => getMapLibre(), []);
     const cameraRef = useRef<any>(null);
     const isMarkerTappedRef = useRef(false);
+    const isMountedRef = useRef(true);
+
     const [is3DMode, setIs3DMode] = useState<boolean>(true);
     const [selectedTheme, setSelectedTheme] = useState<'liberty' | 'bright' | 'dark'>('liberty');
     const [mapBearing, setMapBearing] = useState<number>(0);
-    const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
-      members[0]?.id ?? null
-    );
+    const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
 
-    // Weather state (controlled from parent screen or internal standalone fallback)
     const isControlled = controlledWeatherVisible !== undefined;
     const [internalWeatherVisible, setInternalWeatherVisible] = useState<boolean>(initialWeatherVisible);
     const [internalWeatherMode, setInternalWeatherMode] = useState<WeatherDisplayMode>('both');
@@ -443,17 +537,102 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const [selectedHourIndex, setSelectedHourIndex] = useState<number>(0);
     const [isLoadingWeather, setIsLoadingWeather] = useState<boolean>(false);
     const [isCameraMoving, setIsCameraMoving] = useState<boolean>(false);
+    const [styleLoadedTick, setStyleLoadedTick] = useState<number>(0);
     const lastEmittedBearingRef = useRef<number>(-17.6);
+
+    const [markerSprites, setMarkerSprites] = useState<{
+      readyIcons: Record<string, true>;
+      pinIconByMember: Record<string, string>;
+      compassIconByColor: Record<string, string>;
+    }>({
+      readyIcons: {},
+      pinIconByMember: {},
+      compassIconByColor: {},
+    });
+    const [retryEpoch, setRetryEpoch] = useState<number>(0);
+
+    // Track committed vs in-flight signatures separately so live GPS ticks never orphan avatar fetches
+    const committedPinSigRef = useRef<Record<string, string>>({});
+    const inFlightPinSigRef = useRef<Record<string, string>>({});
+    const hasInitialPinRef = useRef<Record<string, boolean>>({});
+    const knownIconsRef = useRef<Set<string>>(new Set());
+    const requestedCompassRef = useRef<Set<string>>(new Set());
+    const avatarRetryCountRef = useRef<Record<string, number>>({});
+    const retryTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+    useEffect(() => {
+      isMountedRef.current = true;
+      return () => {
+        isMountedRef.current = false;
+        retryTimersRef.current.forEach(clearTimeout);
+        retryTimersRef.current = [];
+      };
+    }, []);
 
     const isWeatherVisible = isControlled ? Boolean(controlledWeatherVisible) : internalWeatherVisible;
     const weatherMode = controlledWeatherMode ?? internalWeatherMode;
-
     const activeSelectedId = propSelectedId !== undefined ? propSelectedId : internalSelectedId;
+    const smoothCoords = useSmoothMemberCoordinates(members);
 
-    // Filter displayed members:
-    // 1. In navigation/route mode: ALWAYS show "You" AND the target member!
-    // 2. In normal mode when a member is focused: show that member.
-    // 3. Otherwise: show all members.
+    const firstValidMember = useMemo(
+      () => members.find((m) => isValidCoord(m.longitude, m.latitude)),
+      [members]
+    );
+    const centerLng = firstValidMember?.longitude ?? 120.5378;
+    const centerLat = firstValidMember?.latitude ?? 14.7275;
+
+    useEffect(() => {
+      if (!MapLibre || isControlled || !isWeatherVisible) return;
+      let isActive = true;
+      setIsLoadingWeather(true);
+
+      Promise.all([
+        fetchRainViewerFrames(),
+        fetchPointForecast(centerLat, centerLng),
+      ])
+        .then(([rvData, fcData]) => {
+          if (!isActive) return;
+          setRadarData(rvData);
+          if (rvData.frames.length > 0) {
+            setActiveFrameIndex(rvData.frames.length - 1);
+          }
+          if (fcData) {
+            setPointForecast(fcData);
+            setSelectedHourIndex(getCurrentHourIndex(fcData.hourly));
+          }
+          setIsLoadingWeather(false);
+        })
+        .catch((err) => {
+          console.warn('[FamilyMapNative3D] Weather load error:', err);
+          if (isActive) setIsLoadingWeather(false);
+        });
+
+      return () => {
+        isActive = false;
+      };
+    }, [MapLibre, isControlled, isWeatherVisible, centerLat, centerLng]);
+
+    const activeTileUrl = useMemo(() => {
+      if (controlledActiveTileUrl !== undefined) return controlledActiveTileUrl;
+      if (!radarData || !radarData.frames || radarData.frames.length === 0) return null;
+      const frame = radarData.frames[activeFrameIndex] || radarData.frames[radarData.frames.length - 1];
+      if (!frame) return null;
+      return getRainViewerTileUrl(radarData.host, frame.path, 512, 2, 1, 1);
+    }, [controlledActiveTileUrl, radarData, activeFrameIndex]);
+
+    const currentWindSpeedMs = useMemo(() => {
+      if (controlledWindSpeedMs !== undefined) return controlledWindSpeedMs;
+      if (!pointForecast?.hourly?.wind_speed_10m) return 3.5;
+      const speedKmh = pointForecast.hourly.wind_speed_10m[selectedHourIndex] ?? 12;
+      return speedKmh / 3.6;
+    }, [controlledWindSpeedMs, pointForecast, selectedHourIndex]);
+
+    const currentWindDirectionDeg = useMemo(() => {
+      if (controlledWindDirectionDeg !== undefined) return controlledWindDirectionDeg;
+      if (!pointForecast?.hourly?.wind_direction_10m) return 45;
+      return pointForecast.hourly.wind_direction_10m[selectedHourIndex] ?? 45;
+    }, [controlledWindDirectionDeg, pointForecast, selectedHourIndex]);
+
     const displayedMembers = useMemo(() => {
       if (navigationRoute) {
         const youMember = members.find((m) => m.relationship === 'You') || members[0];
@@ -476,25 +655,227 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
       return members;
     }, [members, activeSelectedId, navigationRoute]);
 
+    // Eagerly render native marker pins (with avatars) and compass beams for ALL family members on mount
+    useEffect(() => {
+      if (!NativeMarkerBitmap) {
+        console.warn('[FamilyMapNative3D] MarkerBitmap native module unavailable. Rebuild Android native app.');
+        return;
+      }
+
+      for (const member of members) {
+        const spec = getMemberVisualSpec(member, activeSelectedId, navigationRoute);
+        const fullSig = [
+          member.avatarUrl ?? '',
+          spec.initials,
+          spec.isSelf,
+          spec.isSOS,
+          spec.isSelected,
+          spec.ringColor,
+          spec.statusColor,
+          spec.batteryPct ?? -1,
+          spec.batteryColor,
+          spec.isCharging,
+          retryEpoch,
+        ].join('|');
+
+        const alreadyCommitted = committedPinSigRef.current[member.id] === fullSig;
+        const alreadyInFlight = inFlightPinSigRef.current[member.id] === fullSig;
+
+        if (!alreadyCommitted && !alreadyInFlight) {
+          inFlightPinSigRef.current[member.id] = fullSig;
+
+          // Paint instant initials fallback while remote avatar downloads
+          if (member.avatarUrl && !hasInitialPinRef.current[member.id]) {
+            hasInitialPinRef.current[member.id] = true;
+            NativeMarkerBitmap.renderMemberPin({
+              memberId: member.id,
+              avatarUrl: null,
+              initials: spec.initials,
+              isSelf: spec.isSelf,
+              isSOS: spec.isSOS,
+              isSelected: spec.isSelected,
+              ringColor: spec.ringColor,
+              statusColor: spec.statusColor,
+              batteryPct: spec.batteryPct,
+              batteryColor: spec.batteryColor,
+              isCharging: spec.isCharging,
+            })
+              .then((res) => {
+                if (!isMountedRef.current) return;
+                knownIconsRef.current.add(res.iconId);
+                setMarkerSprites((prev) => {
+                  if (prev.pinIconByMember[member.id]) return prev;
+                  return {
+                    ...prev,
+                    readyIcons: { ...prev.readyIcons, [res.iconId]: true },
+                    pinIconByMember: { ...prev.pinIconByMember, [member.id]: res.iconId },
+                  };
+                });
+              })
+              .catch(() => {});
+          }
+
+          NativeMarkerBitmap.renderMemberPin({
+            memberId: member.id,
+            avatarUrl: member.avatarUrl ?? null,
+            initials: spec.initials,
+            isSelf: spec.isSelf,
+            isSOS: spec.isSOS,
+            isSelected: spec.isSelected,
+            ringColor: spec.ringColor,
+            statusColor: spec.statusColor,
+            batteryPct: spec.batteryPct,
+            batteryColor: spec.batteryColor,
+            isCharging: spec.isCharging,
+          })
+            .then((res) => {
+              if (!isMountedRef.current) return;
+              if (inFlightPinSigRef.current[member.id] === fullSig) {
+                delete inFlightPinSigRef.current[member.id];
+              }
+              committedPinSigRef.current[member.id] = fullSig;
+              hasInitialPinRef.current[member.id] = true;
+              knownIconsRef.current.add(res.iconId);
+
+              setMarkerSprites((prev) => ({
+                ...prev,
+                readyIcons: { ...prev.readyIcons, [res.iconId]: true },
+                pinIconByMember: { ...prev.pinIconByMember, [member.id]: res.iconId },
+              }));
+
+              if (member.avatarUrl && !res.hasAvatar) {
+                const tries = avatarRetryCountRef.current[member.id] ?? 0;
+                if (tries < 2) {
+                  avatarRetryCountRef.current[member.id] = tries + 1;
+                  const t = setTimeout(() => {
+                    if (isMountedRef.current) setRetryEpoch((e) => e + 1);
+                  }, 2500);
+                  retryTimersRef.current.push(t);
+                }
+              } else if (res.hasAvatar) {
+                avatarRetryCountRef.current[member.id] = 0;
+              }
+            })
+            .catch(() => {
+              if (inFlightPinSigRef.current[member.id] === fullSig) {
+                delete inFlightPinSigRef.current[member.id];
+              }
+            });
+        }
+
+        if (!requestedCompassRef.current.has(spec.beamColor)) {
+          requestedCompassRef.current.add(spec.beamColor);
+          NativeMarkerBitmap.renderCompassBeam(spec.beamColor)
+            .then((res) => {
+              if (!isMountedRef.current) return;
+              knownIconsRef.current.add(res.iconId);
+              setMarkerSprites((prev) => ({
+                ...prev,
+                readyIcons: { ...prev.readyIcons, [res.iconId]: true },
+                compassIconByColor: { ...prev.compassIconByColor, [spec.beamColor]: res.iconId },
+              }));
+            })
+            .catch(() => {
+              requestedCompassRef.current.delete(spec.beamColor);
+            });
+        }
+      }
+    }, [members, activeSelectedId, navigationRoute, retryEpoch]);
+
+    const sosAreaGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      for (const m of displayedMembers) {
+        if (!m.isSOS) continue;
+        const coord = smoothCoords[m.id] ?? [m.longitude, m.latitude];
+        if (!isValidCoord(coord[0], coord[1])) continue;
+        features.push(
+          {
+            type: 'Feature',
+            id: `sos-outer-${m.id}`,
+            properties: { ring: 'outer' },
+            geometry: createGeodesicCirclePolygon(coord[0], coord[1], 120),
+          },
+          {
+            type: 'Feature',
+            id: `sos-inner-${m.id}`,
+            properties: { ring: 'inner' },
+            geometry: createGeodesicCirclePolygon(coord[0], coord[1], 45),
+          }
+        );
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [displayedMembers, smoothCoords]);
+
     const memberGroundHalosGeoJSON = useMemo(() => {
       return {
         type: 'FeatureCollection' as const,
         features: displayedMembers
-          .filter((m) => Boolean(m.isSOS) || m.id === activeSelectedId)
+          .filter((m) => {
+            if (m.isSOS || m.id !== activeSelectedId) return false;
+            const coord = smoothCoords[m.id] ?? [m.longitude, m.latitude];
+            return isValidCoord(coord[0], coord[1]);
+          })
           .map((m) => ({
             type: 'Feature' as const,
             id: `ground-halo-${m.id}`,
             properties: {
-              isSOS: Boolean(m.isSOS) ? 1 : 0,
-              color: m.isSOS ? '#DC2626' : m.relationship === 'You' ? '#2563EB' : (m.color || '#10B981'),
+              color: m.relationship === 'You' ? '#2563EB' : (m.color || '#10B981'),
             },
             geometry: {
               type: 'Point' as const,
-              coordinates: [m.longitude, m.latitude],
+              coordinates: smoothCoords[m.id] ?? [m.longitude, m.latitude],
             },
           })),
       };
-    }, [displayedMembers, activeSelectedId]);
+    }, [displayedMembers, activeSelectedId, smoothCoords]);
+
+    const memberCompassGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      if (styleLoadedTick === 0) return { type: 'FeatureCollection' as const, features };
+      for (const m of displayedMembers) {
+        if (m.heading == null || !Number.isFinite(m.heading)) continue;
+        const spec = getMemberVisualSpec(m, activeSelectedId, navigationRoute);
+        const compassIcon = markerSprites.compassIconByColor[spec.beamColor];
+        if (!compassIcon || !markerSprites.readyIcons[compassIcon]) continue;
+        const coord = smoothCoords[m.id] ?? [m.longitude, m.latitude];
+        if (!isValidCoord(coord[0], coord[1])) continue;
+        features.push({
+          type: 'Feature',
+          id: `compass-${m.id}`,
+          properties: {
+            memberId: m.id,
+            compassIcon,
+            heading: ((m.heading % 360) + 360) % 360,
+            sortKey: spec.isSOS ? 300 : spec.isSelected ? 200 : 100,
+          },
+          geometry: { type: 'Point', coordinates: coord },
+        });
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [displayedMembers, activeSelectedId, navigationRoute, markerSprites.compassIconByColor, markerSprites.readyIcons, styleLoadedTick, smoothCoords]);
+
+    const memberPinsGeoJSON = useMemo(() => {
+      const features: GeoJSON.Feature[] = [];
+      if (styleLoadedTick === 0) return { type: 'FeatureCollection' as const, features };
+      for (const m of displayedMembers) {
+        const spec = getMemberVisualSpec(m, activeSelectedId, navigationRoute);
+        const pinIcon = markerSprites.pinIconByMember[m.id];
+        if (!pinIcon || !markerSprites.readyIcons[pinIcon]) continue;
+        const coord = smoothCoords[m.id] ?? [m.longitude, m.latitude];
+        if (!isValidCoord(coord[0], coord[1])) continue;
+        features.push({
+          type: 'Feature',
+          id: `pin-${m.id}`,
+          properties: {
+            memberId: m.id,
+            pinIcon,
+            sortKey: spec.isSOS ? 300 : spec.isSelected ? 200 : 100,
+          },
+          geometry: { type: 'Point', coordinates: coord },
+        });
+      }
+      return { type: 'FeatureCollection' as const, features };
+    }, [displayedMembers, activeSelectedId, navigationRoute, markerSprites.pinIconByMember, markerSprites.readyIcons, styleLoadedTick, smoothCoords]);
 
     const routeGeoJSON = useMemo(() => {
       return {
@@ -535,10 +916,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             properties: {
               color: navigationRoute.isOffline ? '#F59E0B' : '#10B981',
             },
-            geometry: {
-              type: 'LineString' as const,
-              coordinates: coords,
-            },
+            geometry: { type: 'LineString' as const, coordinates: coords },
           },
         ],
       };
@@ -552,13 +930,15 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
 
       setInternalSelectedId(member.id);
       onSelectMember?.(member);
-      cameraRef.current?.flyTo({
-        center: [member.longitude, member.latitude],
-        zoom: 18,
-        pitch: is3DMode ? 55 : 0,
-        bearing: -17.6,
-        duration: 1000,
-      });
+      if (isValidCoord(member.longitude, member.latitude)) {
+        cameraRef.current?.flyTo({
+          center: [member.longitude, member.latitude],
+          zoom: 18,
+          pitch: is3DMode ? 55 : 0,
+          bearing: -17.6,
+          duration: 1000,
+        });
+      }
     };
 
     const handleMapPress = () => {
@@ -568,10 +948,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         setInternalSelectedId(null);
         onCancelFocus?.();
         onSelectMember?.(null);
-        cameraRef.current?.easeTo({
-          zoom: 15,
-          duration: 600,
-        });
+        cameraRef.current?.easeTo({ zoom: 15, duration: 600 });
       }
     };
 
@@ -586,13 +963,15 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           const member = members.find((m) => m.id === memberId);
           if (member) onSelectMember?.(member);
         }
-        cameraRef.current?.flyTo({
-          center: [longitude, latitude],
-          zoom: 18,
-          pitch: is3DMode ? 55 : 0,
-          bearing: -17.6,
-          duration: 1000,
-        });
+        if (isValidCoord(longitude, latitude)) {
+          cameraRef.current?.flyTo({
+            center: [longitude, latitude],
+            zoom: 18,
+            pitch: is3DMode ? 55 : 0,
+            bearing: -17.6,
+            duration: 1000,
+          });
+        }
       },
       flyTo: (options) => {
         cameraRef.current?.flyTo(options);
@@ -612,64 +991,9 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
       return null;
     }
 
-    const { Map, Camera, VectorSource, GeoJSONSource, Layer, Marker, ViewAnnotation, RasterSource } = MapLibre;
+    const { Map, Camera, VectorSource, GeoJSONSource, Layer, Marker, ViewAnnotation, Images, RasterSource } = MapLibre;
     const AnnotationComponent = ViewAnnotation || Marker;
     const isUsingViewAnnotation = Boolean(ViewAnnotation);
-    const centerLng = members[0]?.longitude ?? 120.5378;
-    const centerLat = members[0]?.latitude ?? 14.7275;
-
-    // Load weather data on demand or when center changes (only when not controlled from parent)
-    useEffect(() => {
-      if (isControlled || !isWeatherVisible) return;
-      let isMounted = true;
-      setIsLoadingWeather(true);
-
-      Promise.all([
-        fetchRainViewerFrames(),
-        fetchPointForecast(centerLat, centerLng),
-      ])
-        .then(([rvData, fcData]) => {
-          if (!isMounted) return;
-          setRadarData(rvData);
-          if (rvData.frames.length > 0) {
-            setActiveFrameIndex(rvData.frames.length - 1);
-          }
-          if (fcData) {
-            setPointForecast(fcData);
-            setSelectedHourIndex(getCurrentHourIndex(fcData.hourly));
-          }
-          setIsLoadingWeather(false);
-        })
-        .catch((err) => {
-          console.warn('[FamilyMapNative3D] Weather load error:', err);
-          if (isMounted) setIsLoadingWeather(false);
-        });
-
-      return () => {
-        isMounted = false;
-      };
-    }, [isControlled, isWeatherVisible, centerLat, centerLng]);
-
-    const activeTileUrl = useMemo(() => {
-      if (controlledActiveTileUrl !== undefined) return controlledActiveTileUrl;
-      if (!radarData || !radarData.frames || radarData.frames.length === 0) return null;
-      const frame = radarData.frames[activeFrameIndex] || radarData.frames[radarData.frames.length - 1];
-      if (!frame) return null;
-      return getRainViewerTileUrl(radarData.host, frame.path, 512, 2, 1, 1);
-    }, [controlledActiveTileUrl, radarData, activeFrameIndex]);
-
-    const currentWindSpeedMs = useMemo(() => {
-      if (controlledWindSpeedMs !== undefined) return controlledWindSpeedMs;
-      if (!pointForecast?.hourly?.wind_speed_10m) return 3.5;
-      const speedKmh = pointForecast.hourly.wind_speed_10m[selectedHourIndex] ?? 12;
-      return speedKmh / 3.6;
-    }, [controlledWindSpeedMs, pointForecast, selectedHourIndex]);
-
-    const currentWindDirectionDeg = useMemo(() => {
-      if (controlledWindDirectionDeg !== undefined) return controlledWindDirectionDeg;
-      if (!pointForecast?.hourly?.wind_direction_10m) return 45;
-      return pointForecast.hourly.wind_direction_10m[selectedHourIndex] ?? 45;
-    }, [controlledWindDirectionDeg, pointForecast, selectedHourIndex]);
 
     const toggle3DCamera = () => {
       const next3D = !is3DMode;
@@ -688,16 +1012,28 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           style={styles.map}
           mapStyle={OPENFREEMAP_STYLES[selectedTheme]}
           onPress={handleMapPress}
+          onDidFinishLoadingStyle={() => {
+            const ids = Array.from(knownIconsRef.current);
+            if (NativeMarkerBitmap?.syncCachedIcons && ids.length > 0) {
+              NativeMarkerBitmap.syncCachedIcons(ids)
+                .catch(() => 0)
+                .finally(() => {
+                  if (isMountedRef.current) setStyleLoadedTick((t) => t + 1);
+                });
+            } else {
+              setStyleLoadedTick((t) => t + 1);
+            }
+          }}
           onRegionWillChange={(e: any) => {
             setIsCameraMoving(true);
             if (e.nativeEvent?.userInteraction) onMapInteraction?.();
           }}
           onRegionIsChanging={(e: any) => {
             if (e.nativeEvent?.userInteraction) onMapInteraction?.();
-            const heading = e.properties?.heading ?? e.nativeEvent?.properties?.heading;
+            const heading = e.properties?.heading ?? e.nativeEvent?.properties?.heading ?? e.nativeEvent?.bearing;
             if (
               typeof heading === 'number' &&
-              !isNaN(heading) &&
+              Number.isFinite(heading) &&
               Math.abs(heading - lastEmittedBearingRef.current) >= 2
             ) {
               lastEmittedBearingRef.current = heading;
@@ -706,8 +1042,8 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           }}
           onRegionDidChange={(e: any) => {
             setIsCameraMoving(false);
-            const heading = e.properties?.heading ?? e.nativeEvent?.properties?.heading;
-            if (typeof heading === 'number' && !isNaN(heading)) {
+            const heading = e.properties?.heading ?? e.nativeEvent?.properties?.heading ?? e.nativeEvent?.bearing;
+            if (typeof heading === 'number' && Number.isFinite(heading)) {
               lastEmittedBearingRef.current = heading;
               setMapBearing(heading);
             }
@@ -723,26 +1059,29 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             }}
           />
 
-          {/* RainViewer Live & Forecast Precipitation Radar Overlay - Mounted below 3D extruded buildings */}
-          {isWeatherVisible && (weatherMode === 'both' || weatherMode === 'radar') && activeTileUrl && RasterSource && (
-            <RasterSource
-              id="rainviewer-source"
-              tiles={[activeTileUrl]}
-              tileSize={512}
-              maxzoom={7}
-              attribution="Weather data by RainViewer"
-            >
-              <Layer
-                id="rainviewer-layer"
-                type="raster"
-                beforeId="3d-buildings-extrusion"
-                paint={{
-                  'raster-opacity': 0.68,
-                  'raster-fade-duration': 300,
-                }}
-              />
-            </RasterSource>
-          )}
+          {styleLoadedTick > 0 &&
+            isWeatherVisible &&
+            (weatherMode === 'both' || weatherMode === 'radar') &&
+            activeTileUrl &&
+            RasterSource && (
+              <RasterSource
+                id="rainviewer-source"
+                tiles={[activeTileUrl]}
+                tileSize={512}
+                maxzoom={7}
+                attribution="Weather data by RainViewer"
+              >
+                <Layer
+                  id="rainviewer-layer"
+                  type="raster"
+                  beforeId="3d-buildings-extrusion"
+                  paint={{
+                    'raster-opacity': 0.68,
+                    'raster-fade-duration': 300,
+                  }}
+                />
+              </RasterSource>
+            )}
 
           <VectorSource id="openfreemap-planet" url="https://tiles.openfreemap.org/planet">
             <Layer
@@ -829,58 +1168,126 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             />
           </GeoJSONSource>
 
-          {showSafetyPOIs && (
+          {styleLoadedTick > 0 && showSafetyPOIs && (
             <SafetyMarkersOverlay centerLat={centerLat} centerLng={centerLng} MapLibre={MapLibre} />
           )}
 
-          {/* Native OpenGL ground halos for selected / SOS members (100% locked to map surface) */}
+          <GeoJSONSource id="sos-danger-areas" data={sosAreaGeoJSON}>
+            <Layer
+              id="sos-danger-outer-fill"
+              type="fill"
+              source="sos-danger-areas"
+              filter={['==', ['get', 'ring'], 'outer']}
+              paint={{ 'fill-color': '#EF4444', 'fill-opacity': 0.16 }}
+            />
+            <Layer
+              id="sos-danger-outer-stroke"
+              type="line"
+              source="sos-danger-areas"
+              filter={['==', ['get', 'ring'], 'outer']}
+              paint={{ 'line-color': '#DC2626', 'line-width': 2.5, 'line-opacity': 0.78 }}
+            />
+            <Layer
+              id="sos-danger-inner-fill"
+              type="fill"
+              source="sos-danger-areas"
+              filter={['==', ['get', 'ring'], 'inner']}
+              paint={{ 'fill-color': '#DC2626', 'fill-opacity': 0.25 }}
+            />
+            <Layer
+              id="sos-danger-inner-stroke"
+              type="line"
+              source="sos-danger-areas"
+              filter={['==', ['get', 'ring'], 'inner']}
+              paint={{ 'line-color': '#991B1B', 'line-width': 1.8, 'line-opacity': 0.85 }}
+            />
+          </GeoJSONSource>
+
           <GeoJSONSource id="member-ground-halos" data={memberGroundHalosGeoJSON}>
             <Layer
               id="member-ground-halo-outer"
               type="circle"
               source="member-ground-halos"
               paint={{
-                'circle-radius': ['case', ['==', ['get', 'isSOS'], 1], 38, 22],
+                'circle-radius': 22,
                 'circle-color': ['get', 'color'],
-                'circle-opacity': ['case', ['==', ['get', 'isSOS'], 1], 0.22, 0.14],
-                'circle-stroke-width': ['case', ['==', ['get', 'isSOS'], 1], 2.5, 1.5],
+                'circle-opacity': 0.14,
+                'circle-stroke-width': 1.5,
                 'circle-stroke-color': ['get', 'color'],
-                'circle-stroke-opacity': ['case', ['==', ['get', 'isSOS'], 1], 0.75, 0.45],
+                'circle-stroke-opacity': 0.45,
                 'circle-pitch-alignment': 'map',
               }}
             />
           </GeoJSONSource>
 
-          {displayedMembers.map((member) => {
-            const isSelf = member.relationship === 'You';
-            const isTarget = navigationRoute && (member.id === navigationRoute.targetMemberId || member.name === navigationRoute.label);
-            const isNavigating = Boolean(navigationRoute);
-            const isSelected = member.id === activeSelectedId || isTarget || (isNavigating && isSelf);
-            const status = getTrackingStatus(member.lastUpdated, true);
-            const statusColor = member.speed > 1 ? '#22C55E' : status.color;
-            const markerColor = isSelf ? '#2563EB' : isTarget ? '#10B981' : (member.color || '#2176AE');
+          <GeoJSONSource id="family-compass-source" data={memberCompassGeoJSON}>
+            <Layer
+              id="family-compass-layer"
+              type="symbol"
+              source="family-compass-source"
+              layout={{
+                'icon-image': ['get', 'compassIcon'],
+                'icon-rotate': ['get', 'heading'],
+                'icon-rotation-alignment': 'map',
+                'icon-pitch-alignment': 'map',
+                'icon-anchor': 'center',
+                'icon-allow-overlap': true,
+                'icon-ignore-placement': true,
+                'symbol-sort-key': ['get', 'sortKey'],
+              }}
+            />
+          </GeoJSONSource>
 
-            return (
-              <AnimatedNativeMarker
-                key={member.id}
-                member={member}
-                isSelected={Boolean(isSelected)}
-                isSelf={isSelf}
-                isTarget={Boolean(isTarget)}
-                isNavigating={isNavigating}
-                markerColor={markerColor}
-                statusColor={statusColor}
-                status={status}
-                onPress={() => handleFocusOnMember(member)}
-                Annotation={AnnotationComponent}
-                isViewAnnotation={isUsingViewAnnotation}
-                mapBearing={mapBearing}
-              />
-            );
-          })}
+          <GeoJSONSource
+            id="family-pins-source"
+            data={memberPinsGeoJSON}
+            hitbox={{ top: 22, right: 22, bottom: 22, left: 22 }}
+            onPress={(event: any) => {
+              event?.stopPropagation?.();
+              const features = event?.nativeEvent?.features ?? event?.features;
+              const memberId = features?.[0]?.properties?.memberId;
+              if (!memberId) return;
+              const tapped = displayedMembers.find((m) => m.id === memberId);
+              if (tapped) handleFocusOnMember(tapped);
+            }}
+          >
+            <Layer
+              id="family-pins-layer"
+              type="symbol"
+              source="family-pins-source"
+              layout={{
+                'icon-image': ['get', 'pinIcon'],
+                'icon-anchor': 'bottom',
+                'icon-rotation-alignment': 'viewport',
+                'icon-pitch-alignment': 'viewport',
+                'icon-allow-overlap': true,
+                'icon-ignore-placement': true,
+                'symbol-sort-key': ['get', 'sortKey'],
+              }}
+            />
+          </GeoJSONSource>
+
+          {styleLoadedTick > 0 &&
+            displayedMembers.map((member) => {
+              const spec = getMemberVisualSpec(member, activeSelectedId, navigationRoute);
+              if (!spec.isSelected && !spec.isSOS) return null;
+              const coord = smoothCoords[member.id] ?? [member.longitude, member.latitude];
+              if (!isValidCoord(coord[0], coord[1])) return null;
+              return (
+                <MemberCalloutAnnotation
+                  key={`callout-${member.id}`}
+                  member={member}
+                  lngLat={coord}
+                  spec={spec}
+                  onPress={() => handleFocusOnMember(member)}
+                  Annotation={AnnotationComponent}
+                  isViewAnnotation={isUsingViewAnnotation}
+                  styleLoadedTick={styleLoadedTick}
+                />
+              );
+            })}
         </Map>
 
-        {/* Animated Wind Particle Streamlines Overlay (Windy Signature Look) */}
         {isWeatherVisible && (weatherMode === 'both' || weatherMode === 'wind') && (
           <WindParticleOverlay
             windSpeedMs={currentWindSpeedMs}
@@ -914,7 +1321,6 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             <Text style={styles.controlText}>{selectedTheme.toUpperCase()}</Text>
           </TouchableOpacity>
 
-          {/* Live Weather / Rain Radar & Wind Particles Toggle */}
           <TouchableOpacity
             style={[styles.controlButton, styles.weatherControlButton, isWeatherVisible && styles.controlButtonActive]}
             onPress={() => {
@@ -940,7 +1346,6 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           </TouchableOpacity>
         </View>
 
-        {/* Live Weather Radar HUD (Only rendered internally when NOT controlled by parent screen) */}
         {!isControlled && isWeatherVisible && (
           <WeatherHUD
             forecast={pointForecast}
@@ -1027,20 +1432,6 @@ const styles = StyleSheet.create({
     marginTop: -2,
     marginBottom: 2,
   },
-  avatarAnchor: {
-    width: 136,
-    height: 136,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headingContainer: {
-    position: 'absolute',
-    width: 136,
-    height: 136,
-    alignItems: 'center',
-    justifyContent: 'center',
-    zIndex: 1,
-  },
   markerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   markerTitleDot: { width: 6.5, height: 6.5, borderRadius: 3.25 },
   memberName: { color: '#0F172A', fontSize: 12, fontWeight: '800', letterSpacing: 0.1 },
@@ -1093,4 +1484,3 @@ const styles = StyleSheet.create({
   chipDot: { width: 8, height: 8, borderRadius: 4 },
   chipText: { color: '#FFFFFF', fontSize: 12, fontWeight: '600' },
 });
-

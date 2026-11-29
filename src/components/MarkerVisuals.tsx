@@ -153,7 +153,9 @@ export const AvatarPinHub: React.FC<{
           <Image
             source={{ uri: avatarUrl }}
             style={styles.avatar}
+            fadeDuration={0}
             onLoad={onImageLoad}
+            onLoadEnd={onImageLoad}
             onError={onImageLoad}
           />
         ) : (

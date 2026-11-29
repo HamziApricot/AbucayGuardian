@@ -2,6 +2,31 @@
 
 All notable changes to **Abucay Guardian** are documented in this file.
 
+## [2.3.0] - 2026-11-29
+
+### Changed & Improved
+- **Smooth Map-Locked Native Avatar Markers & Compass Beams (`FamilyMapNative3D.tsx`, `MarkerBitmapModule.kt`, `EmergencyAudioPackage.kt`)**:
+  - Replaced `ViewAnnotation`-based avatar pins with MapLibre OpenGL `SymbolLayer` sprites (`family-compass-layer` and `family-pins-layer`) rendered natively at `3x` (`480 dpi`), keeping markers and compass cones locked 1:1 to the map during pan, zoom, tilt, and rotation with `420ms` eased coordinate gliding (`useSmoothMemberCoordinates`).
+  - Added direct native bitmap injection into MapLibre's active `Style` (`Style.addImage` + `syncCachedIcons` on `onDidFinishLoadingStyle`), ensuring all family member avatars load and appear immediately on initial map open without needing to tap a member first.
+- **Wide Fixed-Scale SOS Danger Area Circles (`FamilyMapNative3D.tsx`)**:
+  - Added geodesic fixed-meter red SOS danger zones (`120m` outer zone and `45m` inner core via `createGeodesicCirclePolygon` and `sos-danger-areas` fill/stroke layers) anchored in real-world map meters rather than scaling with marker icons.
+- **Default Compact Pin Pointer (`MarkerBitmapModule.kt`, `FamilyMapNative3D.tsx`)**:
+  - Adjusted the bottom teardrop pointer height to a balanced `11dp` (`91dp` pin height with battery pill / `77dp` without) and aligned `MemberCalloutAnnotation` vertical offsets (`-86` / `-72`).
+- **Version Bump (`app.json`, `package.json`, `package-lock.json`, `android/app/build.gradle`, `AppUpdateService.ts`, `ProfileScreen.tsx`)**:
+  - Updated app version to `2.3.0` and Android `versionCode` to `5`.
+
+### Fixed
+- **Map Tracker Open Crash (`DownloadMapImageTask` `AsyncTask #2` NPE)**:
+  - Bypassed MapLibre's `<Images>` / Fresco `AsyncTask` loader (`DownloadMapImageTask.doInBackground`) for member pins and compass beams by injecting bitmaps directly via `Style.addImage`, eliminating `NullPointerException: println needs a message`.
+- **MapLibre v11 Prop & Annotation Crashes (`FamilyMapNative3D.tsx`)**:
+  - Updated `GeoJSONSource` `hitbox` to v11 `ViewPadding` (`{ top, right, bottom, left }`) to fix `NoSuchKeyException: left`, handled `event.nativeEvent.features` with `stopPropagation()`, and moved all React hooks above early returns.
+  - Initialized `internalSelectedId` to `null` so all family members show on first open, kept `MemberCalloutAnnotation` text-only, and deferred `ViewAnnotation.refresh()` until `styleLoadedTick > 0` and positive `onLayout` bounds.
+- **Avatar Fetch Cancellation & Bitmap Concurrency (`FamilyMapNative3D.tsx`, `MarkerBitmapModule.kt`)**:
+  - Separated `committedPinSigRef` and `inFlightPinSigRef` so live GPS updates no longer orphan in-flight avatar downloads, and added concurrent initials fallbacks.
+  - Added per-key locking (`lockFor`), atomic PNG temp-file writes (`writeBitmapAtomically`), `ReadableType` map checks, zero-dimension bitmap guards before `BitmapShader`, and `data:` / `file://` / `content://` avatar URI support.
+
+---
+
 ## [2.0.0] - 2026-11-28
 
 ### Added
