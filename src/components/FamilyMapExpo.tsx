@@ -148,6 +148,7 @@ const AnimatedFamilyMarker: React.FC<{
   isNavigating: boolean;
   markerColor: string;
   status: any;
+  isZoomedIn: boolean;
   onPress: () => void;
 }> = ({
   member,
@@ -157,6 +158,7 @@ const AnimatedFamilyMarker: React.FC<{
   isNavigating,
   markerColor,
   status,
+  isZoomedIn,
   onPress,
 }) => {
   const isSOS = Boolean(member.isSOS);
@@ -170,8 +172,15 @@ const AnimatedFamilyMarker: React.FC<{
   const avatarScale = useRef(new Animated.Value(isSOS ? 1.25 : isSelected ? 1.15 : 1)).current;
 
   // 3. Name Box Expansion & Collapse Animation (both in and out)
-  const [isBadgeVisible, setIsBadgeVisible] = useState(isSelected || isSOS);
-  const badgeAnim = useRef(new Animated.Value(isSelected || isSOS ? 1 : 0)).current;
+  const isExpanded = isSelected || isSOS;
+  const hasAmbientStatus = Boolean(member.isAtHome && !isSOS) || Boolean(member.statusLabel);
+  const shouldShowPill = isExpanded || (isZoomedIn && hasAmbientStatus);
+
+  const [renderPill, setRenderPill] = useState(shouldShowPill);
+  const [showExpandedCard, setShowExpandedCard] = useState(isExpanded);
+  const pillZoomAnim = useRef(new Animated.Value(shouldShowPill ? 1 : 0)).current;
+  const expandAnim = useRef(new Animated.Value(isExpanded ? 1 : 0)).current;
+  const prevShouldShowRef = useRef(shouldShowPill);
 
   // 4. Critical: tracksViewChanges must be true during animations so Google Maps paints every frame!
   const [tracksViewChanges, setTracksViewChanges] = useState(true);
@@ -202,12 +211,48 @@ const AnimatedFamilyMarker: React.FC<{
     });
   }, []);
 
-  // Smooth Name Box & Avatar spring animation when selected, deselected, or SOS status toggles
+  // 1. Enter & exit pill animation
+  useEffect(() => {
+    const wasShowing = prevShouldShowRef.current;
+    prevShouldShowRef.current = shouldShowPill;
+    setTracksViewChanges(true);
+
+    if (shouldShowPill) {
+      if (!wasShowing) {
+        pillZoomAnim.setValue(0.05);
+        setRenderPill(true);
+      }
+      pillZoomAnim.stopAnimation();
+      Animated.spring(pillZoomAnim, {
+        toValue: 1,
+        damping: 15,
+        stiffness: 200,
+        mass: 0.85,
+        useNativeDriver: false,
+      }).start(() => {
+        setTimeout(() => setTracksViewChanges(false), 80);
+      });
+    } else {
+      pillZoomAnim.stopAnimation();
+      Animated.timing(pillZoomAnim, {
+        toValue: 0,
+        duration: 220,
+        easing: Easing.inOut(Easing.cubic),
+        useNativeDriver: false,
+      }).start(({ finished }) => {
+        if (finished) setRenderPill(false);
+        setTimeout(() => setTracksViewChanges(false), 80);
+      });
+    }
+  }, [shouldShowPill, pillZoomAnim]);
+
+  // 2. Smooth avatar & card expand/collapse transition
   useEffect(() => {
     setTracksViewChanges(true);
 
-    if (isSelected || isSOS) {
-      setIsBadgeVisible(true);
+    if (isExpanded) {
+      setShowExpandedCard(true);
+      expandAnim.stopAnimation();
       Animated.parallel([
         Animated.spring(avatarScale, {
           toValue: isSOS ? 1.25 : 1.15,
@@ -215,16 +260,18 @@ const AnimatedFamilyMarker: React.FC<{
           tension: 70,
           useNativeDriver: false,
         }),
-        Animated.spring(badgeAnim, {
+        Animated.spring(expandAnim, {
           toValue: 1,
-          friction: 6,
-          tension: 65,
+          damping: 16,
+          stiffness: 210,
+          mass: 0.85,
           useNativeDriver: false,
         }),
       ]).start(() => {
-        setTimeout(() => setTracksViewChanges(false), 200);
+        setTimeout(() => setTracksViewChanges(false), 80);
       });
     } else {
+      expandAnim.stopAnimation();
       Animated.parallel([
         Animated.spring(avatarScale, {
           toValue: 1,
@@ -232,17 +279,18 @@ const AnimatedFamilyMarker: React.FC<{
           tension: 70,
           useNativeDriver: false,
         }),
-        Animated.timing(badgeAnim, {
+        Animated.timing(expandAnim, {
           toValue: 0,
-          duration: 220,
+          duration: 200,
+          easing: Easing.inOut(Easing.cubic),
           useNativeDriver: false,
         }),
-      ]).start(() => {
-        setIsBadgeVisible(false);
-        setTracksViewChanges(false);
+      ]).start(({ finished }) => {
+        if (finished) setShowExpandedCard(false);
+        setTimeout(() => setTracksViewChanges(false), 80);
       });
     }
-  }, [isSelected, isSOS]);
+  }, [isExpanded, isSOS, avatarScale, expandAnim]);
 
   // Live battery health calculations
   const batteryPct =
@@ -288,7 +336,7 @@ const AnimatedFamilyMarker: React.FC<{
     member.isSOS,
   ]);
 
-  const isBadgeOpen = isBadgeVisible || Boolean(member.isAtHome && !isSOS) || Boolean(member.statusLabel);
+  const isBadgeOpen = renderPill;
   const atHomeLabel =
     member.isAtHome && !isSOS
       ? formatAtHomeDuration(member.atHomeSinceMs ?? Date.now())
@@ -319,55 +367,91 @@ const AnimatedFamilyMarker: React.FC<{
       >
         {/* Animated Info Pill (Crisp White Name Box or At-Home Dialogue) */}
         {isBadgeOpen && (
-          <View
-            style={[
-              styles.infoBadge,
-              styles.infoBadgeSelected,
-              { borderLeftColor: isSOS ? '#DC2626' : member.isAtHome ? '#4F46E5' : markerColor, borderLeftWidth: 3.5 },
-              isSOS && styles.infoBadgeDanger,
-            ]}
+          <Animated.View
+            style={{
+              alignItems: 'center',
+              opacity: pillZoomAnim,
+              transform: [
+                {
+                  scale: pillZoomAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.78, 1],
+                  }),
+                },
+                {
+                  translateY: pillZoomAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [8, 0],
+                  }),
+                },
+              ],
+            }}
           >
-            {isBadgeVisible ? (
-              <>
-                <View style={styles.markerTitleRow}>
-                  <View style={[styles.markerTitleDot, { backgroundColor: isSOS ? '#DC2626' : markerColor }]} />
-                  <Text style={[styles.memberName, isSOS && styles.memberNameDanger]} numberOfLines={1}>
-                    {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
-                  </Text>
-                </View>
-                {displayStatusLabel && !isSOS && (
-                  <View style={styles.atHomePillRow}>
-                    <Ionicons name={statusIonicon as any} size={10} color={statusAccent} />
-                    <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
+            <Animated.View
+              style={[
+                styles.infoBadge,
+                styles.infoBadgeSelected,
+                {
+                  borderLeftColor: isSOS ? '#DC2626' : member.isAtHome ? '#4F46E5' : markerColor,
+                  borderLeftWidth: 3.5,
+                  transform: showExpandedCard
+                    ? [
+                        {
+                          scale: expandAnim.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [0.9, 1],
+                          }),
+                        },
+                      ]
+                    : undefined,
+                },
+                isSOS && styles.infoBadgeDanger,
+              ]}
+            >
+              {showExpandedCard ? (
+                <>
+                  <View style={styles.markerTitleRow}>
+                    <View style={[styles.markerTitleDot, { backgroundColor: isSOS ? '#DC2626' : markerColor }]} />
+                    <Text style={[styles.memberName, isSOS && styles.memberNameDanger]} numberOfLines={1}>
+                      {isSOS ? `🚨 ${member.name} (IN DANGER!)` : isSelf ? 'You (Live)' : isTarget ? `${member.name} (Destination)` : member.name}
+                    </Text>
                   </View>
-                )}
-                <Text style={[styles.metaText, isSOS && styles.metaTextDanger]}>
-                  {isSOS
-                    ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-                    : isSelf
-                    ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                    : status.isActive
-                      ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                      : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
-                </Text>
-              </>
-            ) : (
-              <View style={styles.atHomePillRow}>
-                <Ionicons name={statusIonicon as any} size={11} color={statusAccent} />
-                <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
-              </View>
-            )}
-          </View>
-        )}
+                  {displayStatusLabel && !isSOS && (
+                    <View style={styles.atHomePillRow}>
+                      <Ionicons name={statusIonicon as any} size={10} color={statusAccent} />
+                      <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
+                    </View>
+                  )}
+                  {(isSOS || isSelf || status.isActive || member.statusKind !== 'offline' || batteryPct !== null) && (
+                    <Text style={[styles.metaText, isSOS && styles.metaTextDanger]}>
+                      {isSOS
+                        ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
+                        : isSelf
+                        ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                        : status.isActive
+                          ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                          : member.statusKind === 'offline'
+                            ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
+                            : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
+                    </Text>
+                  )}
+                </>
+              ) : (
+                <View style={styles.atHomePillRow}>
+                  <Ionicons name={statusIonicon as any} size={11} color={statusAccent} />
+                  <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
+                </View>
+              )}
+            </Animated.View>
 
-        {/* Downward Pointer Triangle */}
-        {isBadgeOpen && (
-          <View
-            style={[
-              styles.nameBoxPointer,
-              isSOS && styles.nameBoxPointerDanger,
-            ]}
-          />
+            {/* Downward Pointer Triangle */}
+            <View
+              style={[
+                styles.nameBoxPointer,
+                isSOS && styles.nameBoxPointerDanger,
+              ]}
+            />
+          </Animated.View>
         )}
 
         {/* Triple-Ring Porcelain-Bezel Avatar Hub */}
@@ -427,6 +511,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
     const [mapMode, setMapMode] = useState<MapLayerMode>('auto');
     const [showLayerMenu, setShowLayerMenu] = useState(false);
     const [isAutoSatellite, setIsAutoSatellite] = useState<boolean>(false);
+    const [showStatusPills, setShowStatusPills] = useState<boolean>(true);
     const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
       members[0]?.id ?? null
     );
@@ -680,6 +765,11 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                 if (prev && approxZoom < 17.0) return false;
                 return prev;
               });
+              setShowStatusPills((prev) => {
+                if (!prev && approxZoom >= 14.8) return true;
+                if (prev && approxZoom < 14.2) return false;
+                return prev;
+              });
             }
           }}
           showsCompass={false}
@@ -896,6 +986,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                   isNavigating={isNavigating}
                   markerColor={markerColor}
                   status={status}
+                  isZoomedIn={showStatusPills}
                   onPress={() => handleFocusOnMember(member)}
                 />
               </React.Fragment>

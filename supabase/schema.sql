@@ -225,4 +225,38 @@ create policy "Users can insert emergency sms dispatches" on public.emergency_sm
 drop policy if exists "Users can view emergency sms dispatches" on public.emergency_sms_dispatches;
 create policy "Users can view emergency sms dispatches" on public.emergency_sms_dispatches for select using (true);
 
+-- ==================== SHARED CIRCLE PLACES & DWELL SYNC ====================
+create table if not exists public.family_places (
+  id text primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  owner_name text,
+  category text not null default 'other',
+  label text not null,
+  address text,
+  latitude double precision not null,
+  longitude double precision not null,
+  radius_meters integer not null default 85,
+  color text,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.family_places enable row level security;
+
+drop policy if exists "Authenticated users can read family places" on public.family_places;
+create policy "Authenticated users can read family places"
+  on public.family_places for select to authenticated using (true);
+
+drop policy if exists "Users manage their own places" on public.family_places;
+create policy "Users manage their own places"
+  on public.family_places for all to authenticated
+  using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+alter table public.tracker
+  add column if not exists dwell_place_id text,
+  add column if not exists dwell_place_label text,
+  add column if not exists dwell_category text,
+  add column if not exists dwell_arrived_at timestamptz,
+  add column if not exists is_charging boolean not null default false,
+  add column if not exists low_power_mode boolean not null default false;
+
 

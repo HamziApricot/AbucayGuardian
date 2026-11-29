@@ -3,10 +3,9 @@ import NetInfo from '@react-native-community/netinfo';
 import { DeviceEventEmitter } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { calculateDistanceMeters } from './RoutingService';
-import { getSavedUserHome, normalizeZoneRadius, type FamilyHomeMarker } from './HomeService';
+import { getSavedUserHome, normalizeZoneRadius, type DwellSubject, type FamilyHomeMarker } from './HomeService';
 import {
-  getSavedPlaces,
-  getCachedPeerSavedPlaces,
+  getAllCirclePlaces,
   type PlaceCategory,
   type SavedPlace,
 } from './PlaceService';
@@ -24,6 +23,13 @@ const STORAGE_OWN_ACTIVITY_STATE = '@abucay_own_activity_state_v1';
 const STORAGE_MEMBER_ACTIVITY_MAP = '@abucay_member_activity_map_v1';
 const STORAGE_PLACE_DWELL_MAP = '@abucay_place_dwell_map_v1';
 const STORAGE_ACTIVITY_QUEUE_KEY = '@abucay_activity_offline_queue_v1';
+
+type PlaceDwellEntry = { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number };
+let placeDwellSyncQueue: Promise<{
+  dwellMap: Record<string, PlaceDwellEntry>;
+  recentLeftMap: Record<string, { label: string; category: PlaceCategory; leftAtMs: number }>;
+}> = Promise.resolve({ dwellMap: {}, recentLeftMap: {} });
+const placeOutsideStreakMap: Record<string, number> = {};
 const MAX_QUEUED_ACTIVITIES = 25;
 const QUEUED_ACTIVITY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -428,8 +434,7 @@ export async function notifyPeerActivitiesOnReconnect(params: {
   const { currentUserId, previousMembers, freshMembers, homes, ownPlaces } = params;
   if (!currentUserId || !Array.isArray(freshMembers) || freshMembers.length === 0) return;
 
-  const peerPlaces = await getCachedPeerSavedPlaces(currentUserId).catch(() => []);
-  const allPlaces = [...ownPlaces, ...peerPlaces];
+  const allPlaces = await getAllCirclePlaces(currentUserId).catch(() => ownPlaces);
   const nowMs = Date.now();
   const existingActMap = await getMemberActivityMap();
   let mapUpdated = false;
@@ -640,8 +645,9 @@ async function runOwnActivityEvaluation(params: {
       color: '#4F46E5',
     });
   }
-  const places = await getSavedPlaces(userId).catch(() => []);
+  const places = await getAllCirclePlaces(userId).catch(() => []);
   for (const p of places) {
+    if (p.category === 'home' && p.userId === userId) continue;
     zones.push({
       id: p.id,
       label: p.label,
@@ -846,55 +852,97 @@ export async function recordIncomingMemberActivity(
 }
 
 /**
- * Tracks arrival dwell timestamps across all tracked Homes & Saved Places for all family members.
+ * Reads the user's true persisted arrival timestamp (including offline arrivals).
  */
-export async function syncAllPlaceDwellMap(
-  subjects: Array<{
-    key: string;
-    userId: string;
-    latitude: number;
-    longitude: number;
-    isSelf?: boolean;
-  }>,
+export async function getOwnActiveDwellState(userId: string): Promise<{
+  placeId: string;
+  label: string;
+  category: PlaceCategory;
+  arrivedAtMs: number;
+} | null> {
+  if (!userId) return null;
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_OWN_ACTIVITY_STATE);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as OwnActivityPersistedState;
+    if (
+      parsed?.userId === userId &&
+      parsed.activePlaceId &&
+      parsed.activePlaceLabel &&
+      typeof parsed.arrivedAtMs === 'number' &&
+      Number.isFinite(parsed.arrivedAtMs)
+    ) {
+      return {
+        placeId: parsed.activePlaceId,
+        label: parsed.activePlaceLabel,
+        category: parsed.activePlaceCategory || 'other',
+        arrivedAtMs: parsed.arrivedAtMs,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Tracks arrival dwell timestamps across all tracked Homes & Saved Places for all family members.
+ * Serializes writes, protects persisted dwell entries before homes finish loading,
+ * ignores coarse GPS fixes (>55m), and requires 2 consecutive outside checks before clearing.
+ */
+export function syncAllPlaceDwellMap(
+  subjects: DwellSubject[],
   homes: FamilyHomeMarker[],
   ownPlaces: SavedPlace[],
-  currentUserId?: string | null
+  currentUserId?: string | null,
+  options?: { homesReady?: boolean }
 ): Promise<{
-  dwellMap: Record<string, { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number }>;
+  dwellMap: Record<string, PlaceDwellEntry>;
   recentLeftMap: Record<string, { label: string; category: PlaceCategory; leftAtMs: number }>;
 }> {
-  let storedDwell: Record<string, { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number }> = {};
-  try {
-    const raw = await AsyncStorage.getItem(STORAGE_PLACE_DWELL_MAP);
-    if (raw) storedDwell = JSON.parse(raw) || {};
-  } catch {}
+  const run = async () => {
+    let storedDwell: Record<string, PlaceDwellEntry> = {};
+    try {
+      const raw = await AsyncStorage.getItem(STORAGE_PLACE_DWELL_MAP);
+      if (raw) storedDwell = JSON.parse(raw) || {};
+    } catch {}
 
-  const peerPlaces = currentUserId ? await getCachedPeerSavedPlaces(currentUserId).catch(() => []) : [];
-  const allPlaces = [...ownPlaces, ...peerPlaces];
-
-  const nowMs = Date.now();
-  const nextDwell: Record<string, { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number }> = {};
-  const recentLeftMap: Record<string, { label: string; category: PlaceCategory; leftAtMs: number }> = {};
-
-  for (const s of subjects) {
-    if (!Number.isFinite(s.latitude) || !Number.isFinite(s.longitude)) continue;
-
-    // Candidate zones: own Home -> any shared family Home -> saved Places
-    const memberZones: TrackedZone[] = [];
-    const matchedHome = homes.find((h) => h.userId === s.userId) || homes[0];
-    if (matchedHome) {
-      memberZones.push({
-        id: `home:${matchedHome.userId}`,
-        label: matchedHome.isSelf ? 'Home' : matchedHome.label.replace(/^'s\s+/, ' '),
-        category: 'home',
-        latitude: matchedHome.latitude,
-        longitude: matchedHome.longitude,
-        radiusMeters: normalizeZoneRadius(matchedHome.radiusMeters, PLACE_ARRIVE_RADIUS_M),
-        color: '#4F46E5',
-      });
+    // Never wipe persisted dwell timers before all family homes finish loading
+    if (options?.homesReady === false) {
+      const preserved: Record<string, PlaceDwellEntry> = {};
+      for (const s of subjects) {
+        if (storedDwell[s.key]) {
+          preserved[s.key] = storedDwell[s.key];
+        }
+      }
+      return { dwellMap: preserved, recentLeftMap: {} };
     }
-    for (const p of allPlaces) {
-      if (p.userId === s.userId || s.isSelf) {
+
+    const allPlaces = currentUserId
+      ? await getAllCirclePlaces(currentUserId).catch(() => ownPlaces)
+      : ownPlaces;
+
+    const nowMs = Date.now();
+    const nextDwell: Record<string, PlaceDwellEntry> = {};
+    const recentLeftMap: Record<string, { label: string; category: PlaceCategory; leftAtMs: number }> = {};
+
+    for (const s of subjects) {
+      if (!Number.isFinite(s.latitude) || !Number.isFinite(s.longitude)) continue;
+
+      // Candidate zones: member's Home + ALL shared Circle Places added by any member
+      const memberZones: TrackedZone[] = [];
+      const matchedHome = homes.find((h) => h.userId === s.userId) || homes[0];
+      if (matchedHome) {
+        memberZones.push({
+          id: `home:${matchedHome.userId}`,
+          label: matchedHome.isSelf ? 'Home' : matchedHome.label.replace(/^'s\s+/, ' '),
+          category: 'home',
+          latitude: matchedHome.latitude,
+          longitude: matchedHome.longitude,
+          radiusMeters: normalizeZoneRadius(matchedHome.radiusMeters, PLACE_ARRIVE_RADIUS_M),
+          color: '#4F46E5',
+        });
+      }
+      for (const p of allPlaces) {
+        if (p.category === 'home' && p.userId === s.userId) continue;
         memberZones.push({
           id: p.id,
           label: p.label,
@@ -905,39 +953,79 @@ export async function syncAllPlaceDwellMap(
           color: p.color,
         });
       }
-    }
 
-    let hit: TrackedZone | null = null;
-    let bestD = Infinity;
-    for (const z of memberZones) {
-      const dist = calculateDistanceMeters(s.latitude, s.longitude, z.latitude, z.longitude);
+      let hit: TrackedZone | null = null;
+      let bestD = Infinity;
       const prev = storedDwell[s.key];
-      const limit = prev && prev.placeId === z.id ? Math.max(PLACE_LEAVE_RADIUS_M, z.radiusMeters + 45) : z.radiusMeters;
-      if (dist <= limit && dist < bestD) {
-        bestD = dist;
-        hit = z;
+      for (const z of memberZones) {
+        const dist = calculateDistanceMeters(s.latitude, s.longitude, z.latitude, z.longitude);
+        const limit =
+          prev && prev.placeId === z.id
+            ? Math.max(PLACE_LEAVE_RADIUS_M, z.radiusMeters + 45)
+            : z.radiusMeters;
+        if (dist <= limit && dist < bestD) {
+          bestD = dist;
+          hit = z;
+        }
+      }
+
+      if (hit) {
+        placeOutsideStreakMap[s.key] = 0;
+
+        // Adopt the member's authoritative arrival timestamp if they were offline in this Place
+        const validAuthArrival =
+          typeof s.authoritativeArrivedAtMs === 'number' &&
+          Number.isFinite(s.authoritativeArrivedAtMs) &&
+          s.authoritativeArrivedAtMs <= nowMs &&
+          nowMs - s.authoritativeArrivedAtMs <= 48 * 3600_000
+            ? s.authoritativeArrivedAtMs
+            : null;
+
+        let resolvedArrivedAtMs = nowMs;
+        if (prev && prev.placeId === hit.id) {
+          resolvedArrivedAtMs =
+            validAuthArrival && validAuthArrival < prev.arrivedAtMs
+              ? validAuthArrival
+              : prev.arrivedAtMs;
+        } else if (validAuthArrival) {
+          resolvedArrivedAtMs = validAuthArrival;
+        }
+
+        nextDwell[s.key] = {
+          placeId: hit.id,
+          label: hit.label,
+          category: hit.category,
+          arrivedAtMs: resolvedArrivedAtMs,
+        };
+      } else if (prev) {
+        // Ignore coarse cold-start GPS fixes (>55m) and require 2 consecutive outside checks
+        const isCoarseFix = typeof s.accuracy === 'number' && s.accuracy > 55;
+        if (isCoarseFix) {
+          nextDwell[s.key] = prev;
+          continue;
+        }
+
+        const streak = (placeOutsideStreakMap[s.key] || 0) + 1;
+        placeOutsideStreakMap[s.key] = streak;
+        if (streak < 2) {
+          nextDwell[s.key] = prev;
+        } else {
+          delete placeOutsideStreakMap[s.key];
+          recentLeftMap[s.key] = {
+            label: prev.label,
+            category: prev.category,
+            leftAtMs: nowMs,
+          };
+        }
       }
     }
 
-    const prev = storedDwell[s.key];
-    if (hit) {
-      nextDwell[s.key] = {
-        placeId: hit.id,
-        label: hit.label,
-        category: hit.category,
-        arrivedAtMs: prev && prev.placeId === hit.id ? prev.arrivedAtMs : nowMs,
-      };
-    } else if (prev) {
-      recentLeftMap[s.key] = {
-        label: prev.label,
-        category: prev.category,
-        leftAtMs: nowMs,
-      };
-    }
-  }
+    await AsyncStorage.setItem(STORAGE_PLACE_DWELL_MAP, JSON.stringify(nextDwell)).catch(() => {});
+    return { dwellMap: nextDwell, recentLeftMap };
+  };
 
-  await AsyncStorage.setItem(STORAGE_PLACE_DWELL_MAP, JSON.stringify(nextDwell)).catch(() => {});
-  return { dwellMap: nextDwell, recentLeftMap };
+  placeDwellSyncQueue = placeDwellSyncQueue.then(run, run);
+  return placeDwellSyncQueue;
 }
 
 /**

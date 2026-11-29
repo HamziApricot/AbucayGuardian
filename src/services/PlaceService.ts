@@ -13,6 +13,7 @@ export type PlaceCategory = 'school' | 'work' | 'home' | 'hospital' | 'church' |
 export interface SavedPlace {
   id: string;
   userId: string;
+  ownerName?: string;
   category: PlaceCategory;
   label: string;
   address: string;
@@ -185,6 +186,7 @@ export async function saveUserPlace(params: {
   const place: SavedPlace = {
     id: params.id || `place_${params.category}_${Date.now()}`,
     userId: params.userId,
+    ownerName: params.ownerName || 'Family Member',
     category: params.category,
     label: trimmedLabel,
     address: cleanAddress,
@@ -194,6 +196,27 @@ export async function saveUserPlace(params: {
     color: preset.color,
     updatedAt,
   };
+
+  // Persist to shared Supabase table so offline/closed family apps fetch it on open
+  supabase
+    .from('family_places')
+    .upsert(
+      {
+        id: place.id,
+        user_id: place.userId,
+        owner_name: place.ownerName,
+        category: place.category,
+        label: place.label,
+        address: place.address,
+        latitude: place.latitude,
+        longitude: place.longitude,
+        radius_meters: place.radiusMeters,
+        color: place.color,
+        updated_at: place.updatedAt,
+      },
+      { onConflict: 'id' }
+    )
+    .then(() => {}, () => {});
 
   const existing = await getSavedPlaces(params.userId);
   const updatedList = [place, ...existing.filter((p) => p.id !== place.id)];
@@ -257,6 +280,8 @@ export async function deleteUserPlace(userId: string, placeId: string): Promise<
   const existing = await getSavedPlaces(userId);
   const updatedList = existing.filter((p) => p.id !== placeId);
 
+  supabase.from('family_places').delete().eq('id', placeId).then(() => {}, () => {});
+
   await AsyncStorage.setItem(
     `${STORAGE_SAVED_PLACES_PREFIX}${userId}`,
     JSON.stringify(updatedList)
@@ -282,4 +307,65 @@ export async function deleteUserPlace(userId: string, placeId: string): Promise<
 
   DeviceEventEmitter.emit(PLACES_UPDATED_EVENT, updatedList);
   return updatedList;
+}
+
+/**
+ * Loads the current user's places AND all family members' shared places
+ * from Supabase + local peer cache.
+ */
+export async function getAllCirclePlaces(
+  currentUserId: string,
+  peerUserIds: string[] = []
+): Promise<SavedPlace[]> {
+  if (!currentUserId) return [];
+
+  const ownPlaces = await getSavedPlaces(currentUserId);
+  const cachedPeerPlaces = await getCachedPeerSavedPlaces(currentUserId);
+  const allIds = Array.from(new Set([currentUserId, ...peerUserIds]));
+
+  let remotePlaces: SavedPlace[] = [];
+  try {
+    const { data, error } = await supabase
+      .from('family_places')
+      .select('*')
+      .in('user_id', allIds);
+
+    if (!error && Array.isArray(data)) {
+      remotePlaces = data
+        .filter((row: any) => isValidPlaceCoord(Number(row.latitude), Number(row.longitude)))
+        .map((row: any) => ({
+          id: String(row.id),
+          userId: String(row.user_id),
+          ownerName: row.owner_name || 'Family Member',
+          category: (row.category as PlaceCategory) || 'other',
+          label: row.label || 'Saved Place',
+          address: row.address || '',
+          latitude: Number(row.latitude),
+          longitude: Number(row.longitude),
+          radiusMeters: normalizeZoneRadius(row.radius_meters, DEFAULT_PLACE_RADIUS_METERS),
+          color: row.color || getPresetForCategory(row.category || 'other').color,
+          updatedAt: row.updated_at || new Date().toISOString(),
+        }));
+
+      const byPeer: Record<string, SavedPlace[]> = {};
+      for (const p of remotePlaces) {
+        if (p.userId !== currentUserId) {
+          byPeer[p.userId] = [...(byPeer[p.userId] || []), p];
+        }
+      }
+      for (const [peerId, list] of Object.entries(byPeer)) {
+        await cachePeerSavedPlaces(currentUserId, peerId, list);
+      }
+    }
+  } catch {}
+
+  const mergedMap = new Map<string, SavedPlace>();
+  for (const p of [...cachedPeerPlaces, ...ownPlaces, ...remotePlaces]) {
+    const existing = mergedMap.get(p.id);
+    if (!existing || Date.parse(p.updatedAt) >= Date.parse(existing.updatedAt)) {
+      mergedMap.set(p.id, p);
+    }
+  }
+
+  return Array.from(mergedMap.values());
 }

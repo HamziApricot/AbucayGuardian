@@ -37,6 +37,7 @@ interface FamilyActionSheetProps {
   onTriggerSOS: () => void;
   onMarkSafe: () => void;
   isMarkedSafe: boolean;
+  onSafeCheckLayout?: (bottomY: number) => void;
 }
 
 export const FamilyActionSheet: React.FC<FamilyActionSheetProps> = ({
@@ -56,6 +57,7 @@ export const FamilyActionSheet: React.FC<FamilyActionSheetProps> = ({
   onTriggerSOS,
   onMarkSafe,
   isMarkedSafe,
+  onSafeCheckLayout,
 }) => {
   // SOS 3-Second Hold Animation State
   const [sosHolding, setSosHolding] = useState(false);
@@ -63,6 +65,8 @@ export const FamilyActionSheet: React.FC<FamilyActionSheetProps> = ({
   const sosProgressAnim = useRef(new Animated.Value(0)).current;
   const isHoldingRef = useRef(false);
   const countdownIntervalRef = useRef<any>(null);
+  const actionsTopYRef = useRef(0);
+  const safeBtnBottomRelRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -175,7 +179,7 @@ export const FamilyActionSheet: React.FC<FamilyActionSheetProps> = ({
                   : `Offline • Last known ${formatFromAgo(member.lastUpdated)}`}
               </Text>
             </View>
-            {(member.statusLabel || (member.isAtHome && !member.isSOS)) && !member.isSOS && (
+            {((member.statusLabel && member.statusKind !== 'offline') || (member.isAtHome && !member.isSOS)) && !member.isSOS && (
               <View
                 style={[
                   styles.atHomeBannerPill,
@@ -220,31 +224,47 @@ export const FamilyActionSheet: React.FC<FamilyActionSheetProps> = ({
       {/* CASE A: ANOTHER FAMILY MEMBER SELECTED (4 Primary Emergency Actions)      */}
       {/* ========================================================================= */}
       {!isSelf ? (
-        <View style={styles.actionsContainer}>
+        <View
+          style={styles.actionsContainer}
+          onLayout={(e) => {
+            actionsTopYRef.current = e.nativeEvent.layout.y;
+            if (safeBtnBottomRelRef.current > 0) {
+              onSafeCheckLayout?.(actionsTopYRef.current + safeBtnBottomRelRef.current);
+            }
+          }}
+        >
           {/* Action 1: Ask "Are You Safe?" Hero Action */}
-          <TouchableOpacity
-            style={[styles.primaryHeroBtn, styles.heroBtnOnline]}
-            onPress={() => onCheckIn(member)}
-            activeOpacity={0.8}
+          <View
+            onLayout={(e) => {
+              const { y, height } = e.nativeEvent.layout;
+              safeBtnBottomRelRef.current = y + height;
+              onSafeCheckLayout?.(actionsTopYRef.current + y + height);
+            }}
           >
-            <View style={styles.heroBtnContent}>
-              <View style={[styles.heroIconCircle, { backgroundColor: '#2563EB' }]}>
-                <Ionicons name="help-buoy" size={22} color="#FFFFFF" />
-              </View>
-              <View style={styles.heroTextCol}>
-                <View style={styles.heroTitleRow}>
-                  <Text style={styles.heroTitle}>Ask "Are You Safe?"</Text>
-                  <View style={styles.livePushBadge}>
-                    <Text style={styles.livePushBadgeText}>{isOnline ? 'LIVE PUSH' : 'HIGH PRIORITY'}</Text>
-                  </View>
+            <TouchableOpacity
+              style={[styles.primaryHeroBtn, styles.heroBtnOnline]}
+              onPress={() => onCheckIn(member)}
+              activeOpacity={0.8}
+            >
+              <View style={styles.heroBtnContent}>
+                <View style={[styles.heroIconCircle, { backgroundColor: '#2563EB' }]}>
+                  <Ionicons name="help-buoy" size={22} color="#FFFFFF" />
                 </View>
-                <Text style={styles.heroSub}>
-                  Sends 1-tap "I'm Safe" or "Need Help" prompt to their screen.
-                </Text>
+                <View style={styles.heroTextCol}>
+                  <View style={styles.heroTitleRow}>
+                    <Text style={styles.heroTitle}>Ask "Are You Safe?"</Text>
+                    <View style={styles.livePushBadge}>
+                      <Text style={styles.livePushBadgeText}>{isOnline ? 'LIVE PUSH' : 'HIGH PRIORITY'}</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.heroSub}>
+                    Sends 1-tap "I'm Safe" or "Need Help" prompt to their screen.
+                  </Text>
+                </View>
               </View>
-            </View>
-            <Ionicons name="chevron-forward" size={18} color="#2563EB" />
-          </TouchableOpacity>
+              <Ionicons name="chevron-forward" size={18} color="#2563EB" />
+            </TouchableOpacity>
+          </View>
 
           {/* Action 2, 3, 4: Quick Action Grid */}
           <View style={styles.actionGrid}>

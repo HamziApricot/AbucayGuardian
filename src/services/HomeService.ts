@@ -10,6 +10,9 @@ const STORAGE_PROMPT_SEEN_PREFIX = '@abucay_home_prompt_seen_v1_';
 const STORAGE_PEER_HOMES_PREFIX = '@abucay_peer_homes_v1_';
 const STORAGE_HOME_DWELL_KEY = '@abucay_home_dwell_v1';
 
+let dwellSyncQueue: Promise<Record<string, number>> = Promise.resolve({});
+const outsideStreakMap: Record<string, number> = {};
+
 export const AT_HOME_RADIUS_METERS = 85;
 const LEFT_HOME_HYSTERESIS_METERS = 125;
 export const MIN_ZONE_RADIUS_METERS = 30;
@@ -525,87 +528,145 @@ export function formatAtHomeDuration(sinceMs: number, nowMs: number = Date.now()
   return `At home for ${days}d ${remHours}h`;
 }
 
+export interface DwellSubject {
+  key: string;
+  userId: string;
+  latitude: number;
+  longitude: number;
+  accuracy?: number;
+  lastUpdated?: string;
+  isSelf?: boolean;
+  /** Authoritative arrival timestamp synced from the member's own device */
+  authoritativeArrivedAtMs?: number | null;
+}
+
 /**
  * Updates persisted dwell-time tracking for every family member near their set Home.
- * Preserves arrival timestamps across restarts and clears once outside 125m hysteresis.
+ * Preserves arrival timestamps across restarts, serializes writes, ignores coarse fixes (>55m),
+ * and requires 2 consecutive outside checks before clearing once outside hysteresis.
  */
-export async function syncHomeDwellMap(
-  subjects: Array<{
-    key: string;
-    userId: string;
-    latitude: number;
-    longitude: number;
-    lastUpdated?: string;
-    isSelf?: boolean;
-  }>,
-  homes: FamilyHomeMarker[]
+export function syncHomeDwellMap(
+  subjects: DwellSubject[],
+  homes: FamilyHomeMarker[],
+  options?: { homesReady?: boolean }
 ): Promise<Record<string, number>> {
-  let stored: Record<string, HomeDwellEntry> = {};
-  try {
-    const raw = await AsyncStorage.getItem(STORAGE_HOME_DWELL_KEY);
-    if (raw) stored = JSON.parse(raw) || {};
-  } catch {}
+  const run = async (): Promise<Record<string, number>> => {
+    let stored: Record<string, HomeDwellEntry> = {};
+    try {
+      const raw = await AsyncStorage.getItem(STORAGE_HOME_DWELL_KEY);
+      if (raw) stored = JSON.parse(raw) || {};
+    } catch {}
 
-  const now = Date.now();
-  let dirty = false;
-  const result: Record<string, number> = {};
-
-  for (const s of subjects) {
-    if (!isValidLatLng(s.latitude, s.longitude)) continue;
-    const matchedHome = homes.find((h) => (s.isSelf ? h.isSelf : h.userId === s.userId));
-    if (!matchedHome || !isValidLatLng(matchedHome.latitude, matchedHome.longitude)) {
-      if (stored[s.key]) {
-        delete stored[s.key];
-        dirty = true;
+    // Never wipe persisted dwell timers before all family homes finish loading
+    if (options?.homesReady === false) {
+      const preserved: Record<string, number> = {};
+      for (const s of subjects) {
+        if (stored[s.key]?.arrivedAtMs) {
+          preserved[s.key] = stored[s.key].arrivedAtMs;
+        }
       }
-      continue;
+      return preserved;
     }
 
-    const dist = calculateDistanceMeters(
-      s.latitude,
-      s.longitude,
-      matchedHome.latitude,
-      matchedHome.longitude
-    );
+    const now = Date.now();
+    let dirty = false;
+    const result: Record<string, number> = {};
 
-    const existing = stored[s.key];
-    const sameHome =
-      existing &&
-      calculateDistanceMeters(
-        existing.homeLat,
-        existing.homeLng,
+    for (const s of subjects) {
+      if (!isValidLatLng(s.latitude, s.longitude)) continue;
+
+      const matchedHome = homes.find((h) => (s.isSelf ? h.isSelf : h.userId === s.userId));
+      if (!matchedHome || !isValidLatLng(matchedHome.latitude, matchedHome.longitude)) {
+        // Keep existing entry if homes list is empty; only clear when homes are confirmed loaded
+        if (homes.length > 0 && stored[s.key]) {
+          delete stored[s.key];
+          delete outsideStreakMap[s.key];
+          dirty = true;
+        }
+        continue;
+      }
+
+      const dist = calculateDistanceMeters(
+        s.latitude,
+        s.longitude,
         matchedHome.latitude,
         matchedHome.longitude
-      ) <= 50;
+      );
 
-    const homeRadius = normalizeZoneRadius(matchedHome.radiusMeters, AT_HOME_RADIUS_METERS);
-    const leaveRadius = Math.max(LEFT_HOME_HYSTERESIS_METERS, homeRadius + 45);
-    if (dist <= homeRadius || (sameHome && dist <= leaveRadius)) {
-      if (sameHome && existing) {
-        result[s.key] = existing.arrivedAtMs;
-      } else {
-        const parsedUpdated = s.lastUpdated ? Date.parse(s.lastUpdated) : NaN;
-        const seededAt =
-          Number.isFinite(parsedUpdated) && parsedUpdated <= now && now - parsedUpdated <= 24 * 3600_000
-            ? parsedUpdated
-            : now;
-        stored[s.key] = {
-          arrivedAtMs: seededAt,
-          homeLat: matchedHome.latitude,
-          homeLng: matchedHome.longitude,
-        };
-        result[s.key] = seededAt;
-        dirty = true;
+      const existing = stored[s.key];
+      const sameHome =
+        existing &&
+        calculateDistanceMeters(
+          existing.homeLat,
+          existing.homeLng,
+          matchedHome.latitude,
+          matchedHome.longitude
+        ) <= 50;
+
+      const homeRadius = normalizeZoneRadius(matchedHome.radiusMeters, AT_HOME_RADIUS_METERS);
+      const leaveRadius = Math.max(LEFT_HOME_HYSTERESIS_METERS, homeRadius + 45);
+
+      if (dist <= homeRadius || (sameHome && dist <= leaveRadius)) {
+        outsideStreakMap[s.key] = 0;
+        const validAuthArrival =
+          typeof s.authoritativeArrivedAtMs === 'number' &&
+          Number.isFinite(s.authoritativeArrivedAtMs) &&
+          s.authoritativeArrivedAtMs <= now &&
+          now - s.authoritativeArrivedAtMs <= 48 * 3600_000
+            ? s.authoritativeArrivedAtMs
+            : null;
+
+        if (sameHome && existing) {
+          // If peer reconnected and reported an earlier real arrival time, adopt it
+          if (validAuthArrival && validAuthArrival < existing.arrivedAtMs) {
+            stored[s.key] = { ...existing, arrivedAtMs: validAuthArrival };
+            result[s.key] = validAuthArrival;
+            dirty = true;
+          } else {
+            result[s.key] = existing.arrivedAtMs;
+          }
+        } else {
+          const parsedUpdated = s.lastUpdated ? Date.parse(s.lastUpdated) : NaN;
+          const seededAt =
+            validAuthArrival ??
+            (Number.isFinite(parsedUpdated) && parsedUpdated <= now && now - parsedUpdated <= 24 * 3600_000
+              ? parsedUpdated
+              : now);
+          stored[s.key] = {
+            arrivedAtMs: seededAt,
+            homeLat: matchedHome.latitude,
+            homeLng: matchedHome.longitude,
+          };
+          result[s.key] = seededAt;
+          dirty = true;
+        }
+      } else if (existing) {
+        // Ignore coarse cold-start GPS fixes (>55m) and require 2 consecutive outside checks
+        const isCoarseFix = typeof s.accuracy === 'number' && s.accuracy > 55;
+        if (isCoarseFix) {
+          result[s.key] = existing.arrivedAtMs;
+          continue;
+        }
+
+        const streak = (outsideStreakMap[s.key] || 0) + 1;
+        outsideStreakMap[s.key] = streak;
+        if (streak < 2) {
+          result[s.key] = existing.arrivedAtMs;
+        } else {
+          delete stored[s.key];
+          delete outsideStreakMap[s.key];
+          dirty = true;
+        }
       }
-    } else if (existing) {
-      delete stored[s.key];
-      dirty = true;
     }
-  }
 
-  if (dirty) {
-    AsyncStorage.setItem(STORAGE_HOME_DWELL_KEY, JSON.stringify(stored)).catch(() => {});
-  }
+    if (dirty) {
+      await AsyncStorage.setItem(STORAGE_HOME_DWELL_KEY, JSON.stringify(stored)).catch(() => {});
+    }
 
-  return result;
+    return result;
+  };
+
+  dwellSyncQueue = dwellSyncQueue.then(run, run);
+  return dwellSyncQueue;
 }

@@ -808,7 +808,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
 
                                     <View style={styles.info}>
                                         <View style={styles.nameRow}>
-                                            <Text style={styles.name} numberOfLines={1}>{item.name}</Text>
+                                            <Text style={styles.name}>{item.name}</Text>
                                             <TouchableOpacity
                                                 style={[styles.relBadge, { backgroundColor: relColor + '12' }]}
                                                 onPress={() => setEditingMember(item)}
@@ -865,6 +865,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
                                             activeOpacity={0.7}
                                         >
                                             <Ionicons name="location" size={16} color={Colors.tracker} />
+                                            <Text style={[styles.miniBtnLabel, { color: Colors.tracker }]}>Locate</Text>
                                         </TouchableOpacity>
                                     )}
                                     <TouchableOpacity
@@ -873,6 +874,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
                                         activeOpacity={0.7}
                                     >
                                         <Ionicons name="call" size={16} color={Colors.hotline} />
+                                        <Text style={[styles.miniBtnLabel, { color: Colors.hotline }]}>Call</Text>
                                     </TouchableOpacity>
                                     <TouchableOpacity
                                         style={[styles.miniBtn, { backgroundColor: Colors.sos + '15' }]}
@@ -880,6 +882,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
                                         activeOpacity={0.7}
                                     >
                                         <Ionicons name="trash-outline" size={16} color={Colors.sos} />
+                                        <Text style={[styles.miniBtnLabel, { color: Colors.sos }]}>Remove</Text>
                                     </TouchableOpacity>
                                 </View>
                             </View>
@@ -1198,12 +1201,12 @@ const styles = StyleSheet.create({
 
     list: { padding: Spacing.lg, paddingBottom: 100 },
     card: {
-        flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+        flexDirection: 'column', alignItems: 'stretch',
         backgroundColor: Colors.white, borderRadius: 24, padding: 14,
         marginBottom: 12, shadowColor: '#000', shadowOpacity: 0.04, shadowRadius: 10, elevation: 2,
-        borderWidth: 1, borderColor: '#F1F5F9',
+        borderWidth: 1, borderColor: '#F1F5F9', gap: 12,
     },
-    cardMain: { flexDirection: 'row', alignItems: 'center', flex: 1, gap: 14 },
+    cardMain: { flexDirection: 'row', alignItems: 'center', gap: 14 },
     avatar: { width: 56, height: 56, borderRadius: 20, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', position: 'relative' },
     avatarImg: { width: '100%', height: '100%' },
     avatarText: { fontSize: 24, fontWeight: '900' },
@@ -1214,7 +1217,7 @@ const styles = StyleSheet.create({
     },
     info: { flex: 1 },
     nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-    name: { fontSize: 16, fontWeight: '800', color: Colors.text, maxWidth: '58%' },
+    name: { fontSize: 16, fontWeight: '800', color: Colors.text },
     phone: { fontSize: 12, color: Colors.textMuted, marginTop: 2, fontWeight: '500' },
     relBadge: {
         flexDirection: 'row', alignItems: 'center', gap: 4,
@@ -1236,8 +1239,15 @@ const styles = StyleSheet.create({
     },
     batteryChipText: { fontSize: 10, fontWeight: '700', color: Colors.textMuted },
 
-    cardActions: { flexDirection: 'row', gap: 6, alignItems: 'center' },
-    miniBtn: { width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+    cardActions: {
+        flexDirection: 'row', gap: 8, alignItems: 'center',
+        borderTopWidth: 1, borderTopColor: '#F1F5F9', paddingTop: 10,
+    },
+    miniBtn: {
+        flex: 1, flexDirection: 'row', gap: 6,
+        height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center',
+    },
+    miniBtnLabel: { fontSize: 12, fontWeight: '700' },
 
     empty: { alignItems: 'center', marginTop: 60, paddingHorizontal: 40 },
     emptyIconBox: {

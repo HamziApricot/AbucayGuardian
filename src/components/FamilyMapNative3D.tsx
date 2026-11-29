@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect, useMemo, useImperativeHandle, forwardRef } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, Alert, NativeModules } from 'react-native';
+import { StyleSheet, View, Text, TouchableOpacity, Alert, NativeModules, Animated, Easing } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { getTrackingStatus } from '../utils/tracking';
 import { fetchAndCacheSafetyPOIs, INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
@@ -50,6 +50,8 @@ const SATELLITE_TILE_URLS = [
 ];
 const AUTO_SATELLITE_ON_ZOOM = 17.4;
 const AUTO_SATELLITE_OFF_ZOOM = 17.0;
+const STATUS_PILL_SHOW_ZOOM = 14.8;
+const STATUS_PILL_HIDE_ZOOM = 14.2;
 
 export const OPENFREEMAP_STYLES = {
   liberty: 'https://tiles.openfreemap.org/styles/liberty',
@@ -444,10 +446,13 @@ const MemberCalloutAnnotation: React.FC<{
   Annotation: any;
   isViewAnnotation: boolean;
   styleLoadedTick: number;
-}> = ({ member, lngLat, spec, nowMs, onPress, Annotation, isViewAnnotation, styleLoadedTick }) => {
+  isZoomedIn: boolean;
+}> = ({ member, lngLat, spec, nowMs, onPress, Annotation, isViewAnnotation, styleLoadedTick, isZoomedIn }) => {
   const annotationRef = useRef<any>(null);
   const [hasLayout, setHasLayout] = useState(false);
   const [layoutSig, setLayoutSig] = useState('');
+  const lastRefreshMsRef = useRef<number>(0);
+
   const { isSOS, isSelf, isTarget, isSelected, markerColor, effectiveMarkerColor, batteryPct, isCharging, batteryHealthStr, status } = spec;
   const isExpanded = isSelected || isSOS;
   const atHomeLabel =
@@ -458,24 +463,116 @@ const MemberCalloutAnnotation: React.FC<{
   const statusAccent = member.badgeColor || (member.isAtHome ? '#4F46E5' : markerColor);
   const statusIonicon = member.statusIcon || (member.isAtHome ? 'home' : 'checkmark-circle');
 
+  const shouldShowCallout = isExpanded || (isZoomedIn && Boolean(displayStatusLabel));
+  const [renderPill, setRenderPill] = useState(shouldShowCallout);
+  const [showExpandedCard, setShowExpandedCard] = useState(isExpanded);
+
+  // Initialize to 1 when already visible on mount so MapLibre never captures a faded snapshot
+  const pillAnim = useRef(new Animated.Value(shouldShowCallout ? 1 : 0)).current;
+  const expandAnim = useRef(new Animated.Value(isExpanded ? 1 : 0)).current;
+  const prevShouldShowRef = useRef(shouldShowCallout);
+
+  const requestBitmapRefresh = React.useCallback((force: boolean = false) => {
+    if (!isViewAnnotation) return;
+    const now = Date.now();
+    if (!force && now - lastRefreshMsRef.current < 32) return;
+    lastRefreshMsRef.current = now;
+    try {
+      annotationRef.current?.refresh?.();
+    } catch {}
+  }, [isViewAnnotation]);
+
+  // Forward animation ticks to MapLibre's ViewAnnotation bitmap texture
+  useEffect(() => {
+    if (!isViewAnnotation) return;
+    const id1 = pillAnim.addListener(() => requestBitmapRefresh(false));
+    const id2 = expandAnim.addListener(() => requestBitmapRefresh(false));
+    return () => {
+      pillAnim.removeListener(id1);
+      expandAnim.removeListener(id2);
+    };
+  }, [isViewAnnotation, pillAnim, expandAnim, requestBitmapRefresh]);
+
+  // 1. Enter & exit animation
+  useEffect(() => {
+    const wasShowing = prevShouldShowRef.current;
+    prevShouldShowRef.current = shouldShowCallout;
+
+    if (shouldShowCallout) {
+      if (!renderPill) {
+        pillAnim.setValue(0.05);
+        setRenderPill(true);
+      } else if (!wasShowing) {
+        pillAnim.setValue(0.05);
+      }
+      pillAnim.stopAnimation();
+      Animated.spring(pillAnim, {
+        toValue: 1,
+        damping: 16,
+        stiffness: 210,
+        mass: 0.85,
+        useNativeDriver: false,
+      }).start(() => {
+        requestBitmapRefresh(true);
+      });
+    } else if (renderPill) {
+      pillAnim.stopAnimation();
+      Animated.timing(pillAnim, {
+        toValue: 0,
+        duration: 220,
+        easing: Easing.inOut(Easing.cubic),
+        useNativeDriver: false,
+      }).start(({ finished }) => {
+        if (finished) {
+          setRenderPill(false);
+          setHasLayout(false);
+        }
+      });
+    }
+  }, [shouldShowCallout, renderPill, pillAnim, requestBitmapRefresh]);
+
+  // 2. Smooth morph between compact pill and expanded selected/SOS card
+  useEffect(() => {
+    if (isExpanded) {
+      setShowExpandedCard(true);
+      expandAnim.stopAnimation();
+      Animated.spring(expandAnim, {
+        toValue: 1,
+        damping: 16,
+        stiffness: 220,
+        mass: 0.85,
+        useNativeDriver: false,
+      }).start(() => {
+        requestBitmapRefresh(true);
+      });
+    } else if (showExpandedCard) {
+      expandAnim.stopAnimation();
+      Animated.timing(expandAnim, {
+        toValue: 0,
+        duration: 200,
+        easing: Easing.inOut(Easing.cubic),
+        useNativeDriver: false,
+      }).start(({ finished }) => {
+        if (finished) {
+          setShowExpandedCard(false);
+          requestBitmapRefresh(true);
+        }
+      });
+    }
+  }, [isExpanded, showExpandedCard, expandAnim, requestBitmapRefresh]);
+
   useEffect(() => {
     if (!isViewAnnotation || !hasLayout || styleLoadedTick === 0) return;
     const timerId = setTimeout(() => {
-      try {
-        annotationRef.current?.refresh?.();
-      } catch {
-        // Ignore transient refresh errors during map unmount or style switch
-      }
-    }, 80);
-    return () => {
-      clearTimeout(timerId);
-    };
+      requestBitmapRefresh(true);
+    }, 45);
+    return () => clearTimeout(timerId);
   }, [
     isViewAnnotation,
     hasLayout,
     layoutSig,
     styleLoadedTick,
-    isExpanded,
+    showExpandedCard,
     isSOS,
     isSelf,
     isTarget,
@@ -490,7 +587,13 @@ const MemberCalloutAnnotation: React.FC<{
     isCharging,
     status.isActive,
     status.fromAgo,
+    renderPill,
+    requestBitmapRefresh,
   ]);
+
+  if (!renderPill) {
+    return null;
+  }
 
   return (
     <Annotation
@@ -501,9 +604,28 @@ const MemberCalloutAnnotation: React.FC<{
       offset={[0, batteryPct !== null ? -86 : -72]}
       onPress={onPress}
     >
-      <View
+      <Animated.View
         collapsable={false}
-        style={styles.markerContainer}
+        style={[
+          styles.markerContainer,
+          {
+            opacity: pillAnim,
+            transform: [
+              {
+                scale: pillAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0.8, 1],
+                }),
+              },
+              {
+                translateY: pillAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [10, 0],
+                }),
+              },
+            ],
+          },
+        ]}
         onLayout={(e) => {
           const { width, height } = e.nativeEvent.layout;
           if (width > 0 && height > 0) {
@@ -513,12 +635,23 @@ const MemberCalloutAnnotation: React.FC<{
           }
         }}
       >
-        {isExpanded ? (
-          <View
+        {showExpandedCard ? (
+          <Animated.View
             style={[
               styles.infoBadge,
               styles.infoBadgeSelected,
-              { borderLeftColor: isSOS ? '#DC2626' : markerColor, borderLeftWidth: 3.5 },
+              {
+                borderLeftColor: isSOS ? '#DC2626' : markerColor,
+                borderLeftWidth: 3.5,
+                transform: [
+                  {
+                    scale: expandAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [0.9, 1],
+                    }),
+                  },
+                ],
+              },
             ]}
           >
             <View style={styles.markerTitleRow}>
@@ -538,16 +671,20 @@ const MemberCalloutAnnotation: React.FC<{
                 </Text>
               </View>
             )}
-            <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
-              {isSOS
-                ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-                : isSelf
-                ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                : status.isActive
-                  ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                  : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${batteryPct}%` : ''}`}
-            </Text>
-          </View>
+            {(isSOS || isSelf || status.isActive || member.statusKind !== 'offline' || batteryPct !== null) && (
+              <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
+                {isSOS
+                  ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
+                  : isSelf
+                  ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                  : status.isActive
+                    ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                    : member.statusKind === 'offline'
+                      ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
+                      : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
+              </Text>
+            )}
+          </Animated.View>
         ) : (
           <View style={[styles.atHomeBubble, { borderColor: `${statusAccent}66` }]}>
             <View style={[styles.atHomeMiniIcon, { backgroundColor: statusAccent }]}>
@@ -564,7 +701,7 @@ const MemberCalloutAnnotation: React.FC<{
             isSOS && { borderTopColor: '#DC2626' },
           ]}
         />
-      </View>
+      </Animated.View>
     </Annotation>
   );
 };
@@ -605,6 +742,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const [mapMode, setMapMode] = useState<MapLayerMode>('auto');
     const [showLayerMenu, setShowLayerMenu] = useState<boolean>(false);
     const [isAutoSatellite, setIsAutoSatellite] = useState<boolean>(false);
+    const [showStatusPills, setShowStatusPills] = useState<boolean>(true);
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
     const [mapBearing, setMapBearing] = useState<number>(0);
     const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
@@ -743,10 +881,6 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         return list;
       }
 
-      if (activeSelectedId) {
-        const focused = members.filter((m) => m.id === activeSelectedId);
-        if (focused.length > 0) return focused;
-      }
       return members;
     }, [members, activeSelectedId, navigationRoute]);
 
@@ -1271,6 +1405,11 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         if (prev && z < AUTO_SATELLITE_OFF_ZOOM) return false;
         return prev;
       });
+      setShowStatusPills((prev) => {
+        if (!prev && z >= STATUS_PILL_SHOW_ZOOM) return true;
+        if (prev && z < STATUS_PILL_HIDE_ZOOM) return false;
+        return prev;
+      });
     };
 
     return (
@@ -1714,6 +1853,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
                   Annotation={AnnotationComponent}
                   isViewAnnotation={isUsingViewAnnotation}
                   styleLoadedTick={styleLoadedTick}
+                  isZoomedIn={showStatusPills}
                 />
               );
             })}

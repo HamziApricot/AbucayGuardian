@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     View, Text, StyleSheet, TouchableOpacity, ActivityIndicator,
-    FlatList, Image, Animated, Linking, Vibration, Platform, DeviceEventEmitter,
+    FlatList, Image, Animated, PanResponder, Linking, Vibration, Platform, DeviceEventEmitter,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -53,7 +53,7 @@ import {
     getLastFetchTimestamp,
 } from '../utils/cache';
 import { getTrackingStatus, formatFromAgo } from '../utils/tracking';
-import { sendEmergencyPushNotification } from '../services/EmergencyNotificationService';
+import { sendEmergencyPushNotification, scheduleLocalFamilyActivityNotification } from '../services/EmergencyNotificationService';
 import { INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
 import { HomeSetupModal } from '../components/HomeSetupModal';
 import { SOSSafeCheckInModal } from '../components/SOSSafeCheckInModal';
@@ -72,12 +72,13 @@ import {
     formatAtHomeDuration,
     reverseGeocodeCoordinates,
     HOME_UPDATED_EVENT,
+    type DwellSubject,
     type FamilyHomeMarker,
     type UserHome,
 } from '../services/HomeService';
 import { AddPlaceModal, type PickedPlaceDraft } from '../components/AddPlaceModal';
 import {
-    getSavedPlaces,
+    getAllCirclePlaces,
     deleteUserPlace,
     cachePeerSavedPlaces,
     getPresetForCategory,
@@ -90,6 +91,7 @@ import {
     flushPendingActivityQueue,
     notifyPeerActivitiesOnReconnect,
     syncAllPlaceDwellMap,
+    getOwnActiveDwellState,
     getMemberLiveActivityStatus,
     getMemberActivityMap,
     recordIncomingMemberActivity,
@@ -144,6 +146,33 @@ export default function FamilyTrackerScreen() {
     const userBatteryRef = useRef<number>(1.0);
     const userChargingRef = useRef<boolean>(false);
     const userLowPowerRef = useRef<boolean>(false);
+    const livePeerPowerRef = useRef<
+        Record<string, { isCharging: boolean; lowPowerMode: boolean; receivedAtMs: number }>
+    >({});
+    const unplugStreakRef = useRef<number>(0);
+
+    const stabilizeOwnPowerState = useCallback(
+        (rawIsCharging: boolean, rawLowPower: boolean) => {
+            if (rawIsCharging) {
+                unplugStreakRef.current = 0;
+                userChargingRef.current = true;
+                setUserIsCharging(true);
+            } else {
+                unplugStreakRef.current += 1;
+                if (unplugStreakRef.current >= 2) {
+                    userChargingRef.current = false;
+                    setUserIsCharging(false);
+                }
+            }
+            userLowPowerRef.current = rawLowPower;
+            setUserLowPowerMode(rawLowPower);
+            return {
+                isCharging: userChargingRef.current,
+                lowPowerMode: userLowPowerRef.current,
+            };
+        },
+        []
+    );
     const myLocationRef = useRef<{ lat: number; lng: number } | null>(null);
     const userSpeedRef = useRef<number>(0);
     const userAccuracyRef = useRef<number>(5);
@@ -156,8 +185,12 @@ export default function FamilyTrackerScreen() {
     });
     const [userRouteHistory, setUserRouteHistory] = useState<[number, number][]>([]);
     const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
-    const [isCollapsed, setIsCollapsed] = useState(false);
-    const [cardHeight, setCardHeight] = useState<number>(360);
+    const [sheetMode, setSheetMode] = useState<'expanded' | 'peek' | 'collapsed'>('expanded');
+    const isCollapsed = sheetMode !== 'expanded';
+    const [cardHeight, setCardHeight] = useState<number>(380);
+    const [headerHandleHeight, setHeaderHandleHeight] = useState<number>(48);
+    const [safeCheckBottomY, setSafeCheckBottomY] = useState<number>(175);
+    const [isDraggingSheet, setIsDraggingSheet] = useState<boolean>(false);
     const [isLocalOnline, setIsLocalOnline] = useState(true);
     const [lastFetchTimestamp, setLastFetchTimestamp] = useState<string | null>(null);
     const wasOnlineRef = useRef(true);
@@ -168,13 +201,16 @@ export default function FamilyTrackerScreen() {
     const userHeadingRef = useRef<number>(0);
     const headingSubRef = useRef<Location.LocationSubscription | null>(null);
     const prevCoordsRef = useRef<{ [userId: string]: { lat: number; lng: number } }>({});
-    const collapseAnim = useRef(new Animated.Value(0)).current; // 0 = expanded, 1 = collapsed
+    const sheetTranslateY = useRef(new Animated.Value(0)).current;
+    const currentTranslateYRef = useRef<number>(0);
+    const dragStartYRef = useRef<number>(0);
     const mapRef = useRef<FamilyMap3DHandle>(null);
     const isTriggeringSOSRef = useRef<boolean>(false);
 
     // Active Emergency SOS alerts for family members in immediate danger
     const [activeSOSAlerts, setActiveSOSAlerts] = useState<ActiveSOSDanger[]>([]);
     const [familyHomes, setFamilyHomes] = useState<FamilyHomeMarker[]>([]);
+    const [homesLoaded, setHomesLoaded] = useState(false);
     const [homeDwellMap, setHomeDwellMap] = useState<Record<string, number>>({});
     const [homeNowTick, setHomeNowTick] = useState<number>(() => Date.now());
     const [showHomeModal, setShowHomeModal] = useState(false);
@@ -183,6 +219,86 @@ export default function FamilyTrackerScreen() {
         Record<string, { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number }>
     >({});
     const [memberActivityMap, setMemberActivityMap] = useState<Record<string, MemberActivitySnapshot>>({});
+    const [placeAlertBanner, setPlaceAlertBanner] = useState<MemberActivitySnapshot | null>(null);
+    const placeBannerAnim = useRef(new Animated.Value(-140)).current;
+    const placeBannerOpacity = useRef(new Animated.Value(0)).current;
+    const placeBannerScale = useRef(new Animated.Value(0.94)).current;
+    const placeDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const shownPopupKeysRef = useRef<Set<string>>(new Set());
+
+    const dismissMapPlacePopup = useCallback(() => {
+        if (placeDismissTimerRef.current) {
+            clearTimeout(placeDismissTimerRef.current);
+            placeDismissTimerRef.current = null;
+        }
+        Animated.parallel([
+            Animated.timing(placeBannerAnim, {
+                toValue: -140,
+                duration: 230,
+                useNativeDriver: true,
+            }),
+            Animated.timing(placeBannerOpacity, {
+                toValue: 0,
+                duration: 200,
+                useNativeDriver: true,
+            }),
+            Animated.timing(placeBannerScale, {
+                toValue: 0.94,
+                duration: 220,
+                useNativeDriver: true,
+            }),
+        ]).start(({ finished }) => {
+            if (finished) {
+                setPlaceAlertBanner(null);
+            }
+        });
+    }, [placeBannerAnim, placeBannerOpacity, placeBannerScale]);
+
+    const showMapPlacePopup = useCallback((snap: MemberActivitySnapshot) => {
+        if (!snap || snap.kind !== 'place' || !snap.placeLabel) return;
+        const dedupKey = `${snap.userId}:${snap.placeId || snap.placeLabel}:${snap.eventType}:${Math.floor(snap.timestampMs / 60_000)}`;
+        if (shownPopupKeysRef.current.has(dedupKey)) return;
+        shownPopupKeysRef.current.add(dedupKey);
+
+        if (placeDismissTimerRef.current) {
+            clearTimeout(placeDismissTimerRef.current);
+        }
+
+        placeBannerAnim.stopAnimation();
+        placeBannerOpacity.stopAnimation();
+        placeBannerScale.stopAnimation();
+        placeBannerAnim.setValue(-140);
+        placeBannerOpacity.setValue(0);
+        placeBannerScale.setValue(0.94);
+
+        setPlaceAlertBanner(snap);
+        Vibration.vibrate([0, 180, 90, 180]);
+
+        Animated.parallel([
+            Animated.spring(placeBannerAnim, {
+                toValue: 0,
+                damping: 16,
+                stiffness: 190,
+                mass: 0.9,
+                useNativeDriver: true,
+            }),
+            Animated.timing(placeBannerOpacity, {
+                toValue: 1,
+                duration: 220,
+                useNativeDriver: true,
+            }),
+            Animated.spring(placeBannerScale, {
+                toValue: 1,
+                damping: 16,
+                stiffness: 200,
+                useNativeDriver: true,
+            }),
+        ]).start();
+
+        placeDismissTimerRef.current = setTimeout(() => {
+            dismissMapPlacePopup();
+        }, 9000);
+    }, [placeBannerAnim, placeBannerOpacity, placeBannerScale, dismissMapPlacePopup]);
     const [showAddPlaceModal, setShowAddPlaceModal] = useState(false);
     const [mapPickDraft, setMapPickDraft] = useState<{ category: PlaceCategory; label: string; radiusMeters: number } | null>(null);
     const [mapCenterCoords, setMapCenterCoords] = useState<{ latitude: number; longitude: number } | null>(null);
@@ -272,15 +388,31 @@ export default function FamilyTrackerScreen() {
         return activeSOSAlerts.find((a) => !dismissedSOSIds.includes(a.id)) || null;
     }, [activeSOSAlerts, dismissedSOSIds]);
 
-    // Animated entrance and continuous pulse & siren swing for danger alert banner
+    const [renderedSOSAlert, setRenderedSOSAlert] = useState<ActiveSOSDanger | null>(null);
+    const dangerBannerOpacity = useRef(new Animated.Value(0)).current;
+
+    // Animated entrance, exit before unmount, and continuous pulse & siren swing for danger alert banner
     useEffect(() => {
         if (visibleSOSAlert) {
-            Animated.spring(dangerBannerAnim, {
-                toValue: 0,
-                tension: 70,
-                friction: 9,
-                useNativeDriver: true,
-            }).start();
+            const isFirstMount = !renderedSOSAlert;
+            setRenderedSOSAlert(visibleSOSAlert);
+            if (isFirstMount) {
+                dangerBannerAnim.setValue(-180);
+                dangerBannerOpacity.setValue(0);
+            }
+            Animated.parallel([
+                Animated.spring(dangerBannerAnim, {
+                    toValue: 0,
+                    tension: 70,
+                    friction: 9,
+                    useNativeDriver: true,
+                }),
+                Animated.timing(dangerBannerOpacity, {
+                    toValue: 1,
+                    duration: 220,
+                    useNativeDriver: true,
+                }),
+            ]).start();
 
             const pulseLoop = Animated.loop(
                 Animated.sequence([
@@ -324,48 +456,144 @@ export default function FamilyTrackerScreen() {
                 pulseLoop.stop();
                 sirenLoop.stop();
             };
-        } else {
-            Animated.timing(dangerBannerAnim, {
-                toValue: -160,
-                duration: 280,
-                useNativeDriver: true,
-            }).start();
+        } else if (renderedSOSAlert) {
+            Animated.parallel([
+                Animated.timing(dangerBannerAnim, {
+                    toValue: -180,
+                    duration: 250,
+                    useNativeDriver: true,
+                }),
+                Animated.timing(dangerBannerOpacity, {
+                    toValue: 0,
+                    duration: 210,
+                    useNativeDriver: true,
+                }),
+            ]).start(({ finished }) => {
+                if (finished) setRenderedSOSAlert(null);
+            });
         }
     }, [visibleSOSAlert]);
 
-    const collapseCard = () => {
-        setIsCollapsed(true);
-        Animated.spring(collapseAnim, {
-            toValue: 1,
-            useNativeDriver: true,
-            tension: 65,
-            friction: 11,
-        }).start();
-    };
-
-    const expandCard = () => {
-        setIsCollapsed(false);
-        Animated.spring(collapseAnim, {
-            toValue: 0,
-            useNativeDriver: true,
-            tension: 65,
-            friction: 11,
-        }).start();
-    };
-
-    const toggleCollapse = () => {
-        if (isCollapsed) {
-            expandCard();
-        } else {
-            collapseCard();
-        }
-    };
+    useEffect(() => {
+        const id = sheetTranslateY.addListener(({ value }) => {
+            currentTranslateYRef.current = value;
+        });
+        return () => sheetTranslateY.removeListener(id);
+    }, [sheetTranslateY]);
 
     const collapsedHeight = 54 + Math.max(insets.bottom, 12);
-    const translateY = collapseAnim.interpolate({
-        inputRange: [0, 1],
-        outputRange: [0, Math.max(0, cardHeight - collapsedHeight)],
+    const peekVisibleHeight = Math.min(
+        cardHeight,
+        headerHandleHeight + safeCheckBottomY + Math.max(insets.bottom, 12) + 12
+    );
+
+    const collapsedSnapY = Math.max(0, cardHeight - collapsedHeight);
+    const peekSnapY = Math.max(0, cardHeight - peekVisibleHeight);
+    const activeMaxSnapY = selectedMemberId ? peekSnapY : collapsedSnapY;
+
+    const sheetMetricsRef = useRef({
+        mode: 'expanded' as 'expanded' | 'peek' | 'collapsed',
+        maxSnapY: 0,
+        hasSelectedMember: false,
     });
+    sheetMetricsRef.current = {
+        mode: sheetMode,
+        maxSnapY: activeMaxSnapY,
+        hasSelectedMember: Boolean(selectedMemberId),
+    };
+
+    const snapToSheetMode = useCallback((targetMode: 'expanded' | 'peek' | 'collapsed', customMaxSnapY?: number) => {
+        const resolvedMode: 'expanded' | 'peek' | 'collapsed' =
+            sheetMetricsRef.current.hasSelectedMember && targetMode === 'collapsed'
+                ? 'peek'
+                : targetMode;
+
+        setSheetMode(resolvedMode);
+
+        const maxY = customMaxSnapY ?? sheetMetricsRef.current.maxSnapY;
+        const toValue = resolvedMode === 'expanded' ? 0 : maxY;
+
+        Animated.spring(sheetTranslateY, {
+            toValue,
+            useNativeDriver: true,
+            tension: 70,
+            friction: 11,
+        }).start();
+    }, [sheetTranslateY]);
+
+    const collapseCard = useCallback(() => {
+        snapToSheetMode(selectedMemberId ? 'peek' : 'collapsed');
+    }, [selectedMemberId, snapToSheetMode]);
+
+    const expandCard = useCallback(() => {
+        snapToSheetMode('expanded');
+    }, [snapToSheetMode]);
+
+    const peekMemberSheet = useCallback(() => {
+        snapToSheetMode('peek');
+    }, [snapToSheetMode]);
+
+    useEffect(() => {
+        if (isDraggingSheet) return;
+        const targetY = sheetMode === 'expanded' ? 0 : activeMaxSnapY;
+        sheetTranslateY.setValue(targetY);
+        currentTranslateYRef.current = targetY;
+    }, [cardHeight, peekVisibleHeight, activeMaxSnapY, sheetMode, isDraggingSheet, sheetTranslateY]);
+
+    const sheetPanResponder = useRef(
+        PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onMoveShouldSetPanResponder: (_, gestureState) => Math.abs(gestureState.dy) > 3,
+            onPanResponderGrant: () => {
+                sheetTranslateY.stopAnimation((val) => {
+                    currentTranslateYRef.current = val;
+                    dragStartYRef.current = val;
+                });
+                setIsDraggingSheet(true);
+            },
+            onPanResponderMove: (_, gestureState) => {
+                const { maxSnapY } = sheetMetricsRef.current;
+                const rawY = dragStartYRef.current + gestureState.dy;
+
+                // Gentle rubber-band resistance at top (0) and bottom (peek / collapsed)
+                let clampedY = rawY;
+                if (rawY < 0) {
+                    clampedY = rawY * 0.18;
+                } else if (rawY > maxSnapY) {
+                    clampedY = maxSnapY + (rawY - maxSnapY) * 0.18;
+                }
+                sheetTranslateY.setValue(clampedY);
+            },
+            onPanResponderRelease: (_, gestureState) => {
+                setIsDraggingSheet(false);
+                const { mode, maxSnapY, hasSelectedMember } = sheetMetricsRef.current;
+                const restMode: 'expanded' | 'peek' | 'collapsed' = hasSelectedMember ? 'peek' : 'collapsed';
+
+                // Tap on the middle gray handle toggles between peek/collapsed and expanded
+                if (Math.abs(gestureState.dx) < 6 && Math.abs(gestureState.dy) < 6) {
+                    snapToSheetMode(mode === 'expanded' ? restMode : 'expanded', maxSnapY);
+                    return;
+                }
+
+                const finalY = dragStartYRef.current + gestureState.dy;
+                const swipedUp = gestureState.vy < -0.35;
+                const swipedDown = gestureState.vy > 0.35;
+
+                if (swipedUp) {
+                    snapToSheetMode('expanded', maxSnapY);
+                } else if (swipedDown) {
+                    snapToSheetMode(restMode, maxSnapY);
+                } else {
+                    snapToSheetMode(finalY < maxSnapY * 0.5 ? 'expanded' : restMode, maxSnapY);
+                }
+            },
+            onPanResponderTerminate: () => {
+                setIsDraggingSheet(false);
+                const { mode, maxSnapY, hasSelectedMember } = sheetMetricsRef.current;
+                snapToSheetMode(mode === 'expanded' ? 'expanded' : hasSelectedMember ? 'peek' : 'collapsed', maxSnapY);
+            },
+        })
+    ).current;
 
     const [, setTick] = useState(0);
     // Periodically tick for relative timestamps and poll fresh family locations when online
@@ -409,11 +637,8 @@ export default function FamilyTrackerScreen() {
 
         unsubscribe = subscribeToBatteryHealth((info) => {
             setUserBattery(info.level);
-            setUserIsCharging(info.isCharging);
-            setUserLowPowerMode(info.lowPowerMode);
             userBatteryRef.current = info.level;
-            userChargingRef.current = info.isCharging;
-            userLowPowerRef.current = info.lowPowerMode;
+            const stable = stabilizeOwnPowerState(Boolean(info.isCharging), Boolean(info.lowPowerMode));
 
             // Immediately broadcast battery health update to family map even when stationary
             if (myLocationRef.current) {
@@ -423,8 +648,8 @@ export default function FamilyTrackerScreen() {
                     userAccuracyRef.current,
                     info.level,
                     userHeadingRef.current,
-                    info.isCharging,
-                    info.lowPowerMode,
+                    stable.isCharging,
+                    stable.lowPowerMode,
                     true // force DB sync on battery/charging change
                 );
             }
@@ -469,6 +694,21 @@ export default function FamilyTrackerScreen() {
             return;
         }
 
+        const ownDwell = await getOwnActiveDwellState(user.id);
+        const dwellPayload = ownDwell
+            ? {
+                  dwell_place_id: ownDwell.placeId,
+                  dwell_place_label: ownDwell.label,
+                  dwell_category: ownDwell.category,
+                  dwell_arrived_at: new Date(ownDwell.arrivedAtMs).toISOString(),
+              }
+            : {
+                  dwell_place_id: null,
+                  dwell_place_label: null,
+                  dwell_category: null,
+                  dwell_arrived_at: null,
+              };
+
         // 1. Peer-to-peer broadcast for instant real-time UI indicator on all circle members' devices (0ms DB latency)
         try {
             await supabase.channel('family-broadcast').send({
@@ -485,6 +725,7 @@ export default function FamilyTrackerScreen() {
                     low_power_mode: lowPowerMode,
                     heading,
                     updated_at: nowIso,
+                    ...dwellPayload,
                 },
             });
         } catch { }
@@ -519,10 +760,31 @@ export default function FamilyTrackerScreen() {
                 battery,
                 updated_at: nowIso,
             };
+            const powerPayload = {
+                is_charging: isCharging,
+                low_power_mode: lowPowerMode,
+            };
 
-            let res = await supabase.from('tracker').upsert({ ...basePayload, heading }, { onConflict: 'user_id' });
+            // Tier 1: Full payload (heading + power + dwell)
+            let res = await supabase.from('tracker').upsert({
+                ...basePayload,
+                heading,
+                ...powerPayload,
+                ...dwellPayload,
+            }, { onConflict: 'user_id' });
+
+            // Tier 2: Heading + power (if dwell_* columns aren't created yet)
             if (res.error) {
-                res = await supabase.from('tracker').upsert(basePayload, { onConflict: 'user_id' });
+                res = await supabase.from('tracker').upsert({
+                    ...basePayload,
+                    heading,
+                    ...powerPayload,
+                }, { onConflict: 'user_id' });
+            }
+
+            // Tier 3: Base payload without extra columns
+            if (res.error) {
+                res = await supabase.from('tracker').upsert({ ...basePayload, heading }, { onConflict: 'user_id' });
             }
             if (res.error) {
                 await supabase.from('tracker').upsert({
@@ -565,17 +827,34 @@ export default function FamilyTrackerScreen() {
         } catch { }
     };
 
-    // Active sharing heartbeat: even when stationary, refresh our timestamp and battery every 20s
+    // Active sharing heartbeat: even when stationary, refresh our timestamp, battery, charging & low-power state every 20s
     useEffect(() => {
         if (!user?.id || !myLocation) return;
 
         const heartbeat = setInterval(async () => {
-            let freshBattery = userBattery;
+            let freshBattery = userBatteryRef.current;
+            let freshCharging = userChargingRef.current;
+            let freshLowPower = userLowPowerRef.current;
+
             try {
-                const bLevel = await getDeviceBatteryLevel();
-                if (bLevel !== null && bLevel >= 0) {
-                    freshBattery = bLevel;
-                    setUserBattery(bLevel);
+                const power = await getDevicePowerState();
+                if (power) {
+                    freshBattery = power.level;
+                    userBatteryRef.current = freshBattery;
+                    setUserBattery(freshBattery);
+                    const stable = stabilizeOwnPowerState(
+                        Boolean(power.isCharging),
+                        Boolean(power.lowPowerMode)
+                    );
+                    freshCharging = stable.isCharging;
+                    freshLowPower = stable.lowPowerMode;
+                } else {
+                    const bLevel = await getDeviceBatteryLevel();
+                    if (bLevel !== null && bLevel >= 0) {
+                        freshBattery = bLevel;
+                        userBatteryRef.current = bLevel;
+                        setUserBattery(bLevel);
+                    }
                 }
             } catch { }
 
@@ -584,12 +863,14 @@ export default function FamilyTrackerScreen() {
                 userSpeed,
                 userAccuracy,
                 freshBattery,
-                userHeadingRef.current
+                userHeadingRef.current,
+                freshCharging,
+                freshLowPower
             );
         }, 20000);
 
         return () => clearInterval(heartbeat);
-    }, [user?.id, myLocation?.lat, myLocation?.lng, userAccuracy, userSpeed, userBattery]);
+    }, [user?.id, myLocation?.lat, myLocation?.lng, userAccuracy, userSpeed]);
 
     const flushQueuedLocations = async () => {
         try {
@@ -704,6 +985,7 @@ export default function FamilyTrackerScreen() {
             peerList
         );
         setFamilyHomes(homes);
+        setHomesLoaded(true);
     }, [user?.id, userProfile?.name, familyLocations]);
 
     useEffect(() => {
@@ -722,9 +1004,12 @@ export default function FamilyTrackerScreen() {
             setSavedPlaces([]);
             return;
         }
-        const places = await getSavedPlaces(user.id);
+        const peerIds = familyLocations
+            .map((m) => m.member_user_id)
+            .filter((id): id is string => Boolean(id && id !== user.id));
+        const places = await getAllCirclePlaces(user.id, peerIds);
         setSavedPlaces(places);
-    }, [user?.id]);
+    }, [user?.id, familyLocations]);
 
     useEffect(() => {
         refreshSavedPlaces();
@@ -735,17 +1020,40 @@ export default function FamilyTrackerScreen() {
         const ownActSub = DeviceEventEmitter.addListener(OWN_ACTIVITY_UPDATED_EVENT, (snap: MemberActivitySnapshot) => {
             if (!snap?.userId) return;
             setMemberActivityMap((prev) => ({ ...prev, [snap.userId]: snap }));
+            if (snap.userId !== user?.id && snap.kind === 'place') {
+                showMapPlacePopup(snap);
+            }
         });
         const peerActSub = DeviceEventEmitter.addListener(FAMILY_MEMBER_ACTIVITY_EVENT, async (payload: any) => {
             const nextMap = await recordIncomingMemberActivity(payload).catch(() => null);
-            if (nextMap) setMemberActivityMap(nextMap);
+            if (nextMap) {
+                setMemberActivityMap(nextMap);
+                const snap = payload?.user_id ? nextMap[payload.user_id] : null;
+                if (snap && snap.userId !== user?.id && snap.kind === 'place') {
+                    showMapPlacePopup(snap);
+                    if (payload?.title && payload?.body) {
+                        scheduleLocalFamilyActivityNotification({
+                            title: payload.title,
+                            body: payload.body,
+                            data: {
+                                userId: snap.userId,
+                                kind: 'place',
+                                eventType: snap.eventType,
+                                placeLabel: snap.placeLabel,
+                                lat: snap.lat,
+                                lng: snap.lng,
+                            },
+                        }).catch(() => {});
+                    }
+                }
+            }
         });
         return () => {
             placeSub.remove();
             ownActSub.remove();
             peerActSub.remove();
         };
-    }, [refreshSavedPlaces]);
+    }, [refreshSavedPlaces, showMapPlacePopup, user?.id]);
 
     useEffect(() => {
         if (!mapPickDraft || !mapCenterCoords) return;
@@ -977,6 +1285,20 @@ export default function FamilyTrackerScreen() {
                         }
                         return prev.map((m) => {
                             if (m.member_user_id === row.user_id) {
+                                const livePower = livePeerPowerRef.current[row.user_id];
+                                const hasFreshBroadcast = livePower && Date.now() - livePower.receivedAtMs < 25_000;
+                                const nextIsCharging =
+                                    typeof row.is_charging === 'boolean'
+                                        ? row.is_charging || Boolean(hasFreshBroadcast && livePower.isCharging)
+                                        : hasFreshBroadcast
+                                        ? livePower.isCharging
+                                        : m.is_charging;
+                                const nextLowPower =
+                                    typeof row.low_power_mode === 'boolean'
+                                        ? row.low_power_mode
+                                        : hasFreshBroadcast
+                                        ? livePower.lowPowerMode
+                                        : m.low_power_mode;
                                 return {
                                     ...m,
                                     lat: row.lat ?? m.lat,
@@ -984,6 +1306,8 @@ export default function FamilyTrackerScreen() {
                                     accuracy: row.accuracy ?? m.accuracy,
                                     speed: row.speed ?? m.speed,
                                     battery: row.battery !== undefined ? row.battery : m.battery,
+                                    is_charging: nextIsCharging,
+                                    low_power_mode: nextLowPower,
                                     heading: computedHeading !== undefined ? computedHeading : m.heading,
                                     updated_at: row.updated_at || new Date().toISOString(),
                                 };
@@ -1027,6 +1351,14 @@ export default function FamilyTrackerScreen() {
             .on('broadcast', { event: 'location_update' }, ({ payload }) => {
                 if (!payload || payload.user_id === user.id) return;
 
+                if (typeof payload.is_charging === 'boolean') {
+                    livePeerPowerRef.current[payload.user_id] = {
+                        isCharging: payload.is_charging,
+                        lowPowerMode: Boolean(payload.low_power_mode),
+                        receivedAtMs: Date.now(),
+                    };
+                }
+
                 let memberHeading = payload.heading;
                 if (memberHeading == null && payload.lat && payload.lng) {
                     const prev = prevCoordsRef.current[payload.user_id];
@@ -1053,6 +1385,10 @@ export default function FamilyTrackerScreen() {
                                 low_power_mode: payload.low_power_mode !== undefined ? payload.low_power_mode : m.low_power_mode,
                                 heading: memberHeading !== undefined ? memberHeading : m.heading,
                                 updated_at: payload.updated_at || m.updated_at,
+                                dwell_place_id: payload.dwell_place_id !== undefined ? payload.dwell_place_id : (m as any).dwell_place_id,
+                                dwell_place_label: payload.dwell_place_label !== undefined ? payload.dwell_place_label : (m as any).dwell_place_label,
+                                dwell_category: payload.dwell_category !== undefined ? payload.dwell_category : (m as any).dwell_category,
+                                dwell_arrived_at: payload.dwell_arrived_at !== undefined ? payload.dwell_arrived_at : (m as any).dwell_arrived_at,
                             };
                         }
                         return m;
@@ -1239,10 +1575,10 @@ export default function FamilyTrackerScreen() {
             }
         }
 
-        // Initial position with Highest Precision GPS (Hardware satellite GNSS)
+        // Initial position with High Precision GPS
         try {
             const loc = await Location.getCurrentPositionAsync({
-                accuracy: Location.Accuracy.Balanced,
+                accuracy: Location.Accuracy.High,
             });
             const coords = { lat: loc.coords.latitude, lng: loc.coords.longitude };
             const curAcc = Math.round(loc.coords.accuracy ?? 5);
@@ -1331,14 +1667,14 @@ export default function FamilyTrackerScreen() {
                     const power = await getDevicePowerState();
                     if (power) {
                         curBat = power.level;
-                        curCharging = power.isCharging;
-                        curLowPower = power.lowPowerMode;
                         userBatteryRef.current = curBat;
-                        userChargingRef.current = curCharging;
-                        userLowPowerRef.current = curLowPower;
                         setUserBattery(curBat);
-                        setUserIsCharging(curCharging);
-                        setUserLowPowerMode(curLowPower);
+                        const stable = stabilizeOwnPowerState(
+                            Boolean(power.isCharging),
+                            Boolean(power.lowPowerMode)
+                        );
+                        curCharging = stable.isCharging;
+                        curLowPower = stable.lowPowerMode;
                     }
                 } catch { }
 
@@ -1612,6 +1948,19 @@ export default function FamilyTrackerScreen() {
                 const resolvedSpeed = loc?.speed ?? hist?.speed ?? m.speed ?? prevCached?.speed ?? 0;
                 const resolvedHeading = loc?.heading ?? hist?.heading ?? m.heading ?? prevCached?.heading ?? null;
 
+                const livePower = livePeerPowerRef.current[m.member_user_id];
+                const hasFreshBroadcast = livePower && Date.now() - livePower.receivedAtMs < 30_000;
+                const resolvedIsCharging = hasFreshBroadcast
+                    ? livePower.isCharging
+                    : typeof loc?.is_charging === 'boolean'
+                    ? loc.is_charging
+                    : Boolean(prevCached?.is_charging ?? false);
+                const resolvedLowPower = hasFreshBroadcast
+                    ? livePower.lowPowerMode
+                    : typeof loc?.low_power_mode === 'boolean'
+                    ? loc.low_power_mode
+                    : Boolean(prevCached?.low_power_mode ?? false);
+
                 return {
                     ...m,
                     name: liveUser?.name || m.name || prevCached?.name,
@@ -1622,9 +1971,15 @@ export default function FamilyTrackerScreen() {
                     accuracy: resolvedAccuracy,
                     speed: resolvedSpeed,
                     battery: resolvedBattery,
+                    is_charging: resolvedIsCharging,
+                    low_power_mode: resolvedLowPower,
                     heading: resolvedHeading,
                     updated_at: resolvedUpdatedAt,
                     relationship: m.relationship || prevCached?.relationship || 'Family',
+                    dwell_place_id: loc?.dwell_place_id ?? prevCached?.dwell_place_id ?? null,
+                    dwell_place_label: loc?.dwell_place_label ?? prevCached?.dwell_place_label ?? null,
+                    dwell_category: loc?.dwell_category ?? prevCached?.dwell_category ?? null,
+                    dwell_arrived_at: loc?.dwell_arrived_at ?? prevCached?.dwell_arrived_at ?? null,
                 };
             });
 
@@ -1691,7 +2046,28 @@ export default function FamilyTrackerScreen() {
             }
 
             const nowIso = new Date().toISOString();
-            setFamilyLocations(merged);
+            setFamilyLocations((prev) =>
+                merged.map((nextItem: any) => {
+                    const liveInMemory = prev.find(
+                        (p) => (nextItem.member_user_id && p.member_user_id === nextItem.member_user_id) || p.id === nextItem.id
+                    );
+                    if (!liveInMemory) return nextItem;
+                    const nextTs = nextItem.updated_at ? Date.parse(nextItem.updated_at) : 0;
+                    const memTs = liveInMemory.updated_at ? Date.parse(liveInMemory.updated_at) : 0;
+                    if (memTs > nextTs) {
+                        return {
+                            ...nextItem,
+                            lat: liveInMemory.lat ?? nextItem.lat,
+                            lng: liveInMemory.lng ?? nextItem.lng,
+                            battery: liveInMemory.battery ?? nextItem.battery,
+                            is_charging: liveInMemory.is_charging ?? nextItem.is_charging,
+                            low_power_mode: liveInMemory.low_power_mode ?? nextItem.low_power_mode,
+                            updated_at: liveInMemory.updated_at,
+                        };
+                    }
+                    return nextItem;
+                })
+            );
             setLastFetchTimestamp(nowIso);
             saveLastFetchTimestamp(nowIso);
             AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(merged)).catch(() => {});
@@ -1744,6 +2120,7 @@ export default function FamilyTrackerScreen() {
         // If tapping the already focused member, toggle off and show all members with smooth zoom
         if (memberId && memberId === selectedMemberId) {
             setSelectedMemberId(null);
+            expandCard();
             if (myLocation) {
                 mapRef.current?.animateToRegion?.({
                     latitude: myLocation.lat,
@@ -1761,7 +2138,7 @@ export default function FamilyTrackerScreen() {
             setSelectedMemberId(memberId);
         }
         mapRef.current?.focusOnCoordinates(numLat, numLng, memberId);
-        expandCard();
+        peekMemberSheet();
 
         if (!status.isActive) {
             showToast({
@@ -1877,20 +2254,14 @@ export default function FamilyTrackerScreen() {
             setPlaceDwellMap({});
             return;
         }
-        const subjects: Array<{
-            key: string;
-            userId: string;
-            latitude: number;
-            longitude: number;
-            lastUpdated?: string;
-            isSelf?: boolean;
-        }> = [];
+        const subjects: DwellSubject[] = [];
         if (myLocation) {
             subjects.push({
                 key: user.id,
                 userId: user.id,
                 latitude: myLocation.lat,
                 longitude: myLocation.lng,
+                accuracy: userAccuracy,
                 isSelf: true,
             });
         }
@@ -1898,33 +2269,32 @@ export default function FamilyTrackerScreen() {
             const lat = typeof m.lat === 'string' ? parseFloat(m.lat) : m.lat;
             const lng = typeof m.lng === 'string' ? parseFloat(m.lng) : m.lng;
             if (lat && lng && !isNaN(lat) && !isNaN(lng) && m.member_user_id) {
+                const authMs = (m as any).dwell_arrived_at ? Date.parse((m as any).dwell_arrived_at) : NaN;
                 subjects.push({
                     key: m.id,
                     userId: m.member_user_id,
                     latitude: lat,
                     longitude: lng,
+                    accuracy: typeof (m as any).accuracy === 'number' ? (m as any).accuracy : undefined,
                     lastUpdated: m.updated_at,
                     isSelf: false,
+                    authoritativeArrivedAtMs: Number.isFinite(authMs) ? authMs : null,
                 });
             }
         }
-        if (familyHomes.length > 0) {
-            syncHomeDwellMap(subjects, familyHomes)
-                .then(setHomeDwellMap)
-                .catch(() => {});
-        } else {
-            setHomeDwellMap({});
-        }
-        syncAllPlaceDwellMap(subjects, familyHomes, savedPlaces, user.id)
+        syncHomeDwellMap(subjects, familyHomes, { homesReady: homesLoaded })
+            .then(setHomeDwellMap)
+            .catch(() => {});
+        syncAllPlaceDwellMap(subjects, familyHomes, savedPlaces, user.id, { homesReady: homesLoaded })
             .then((res) => setPlaceDwellMap(res.dwellMap))
             .catch(() => {});
-    }, [user?.id, myLocation, sortedFamilyMembers, familyHomes, savedPlaces]);
+    }, [user?.id, myLocation, userAccuracy, sortedFamilyMembers, familyHomes, homesLoaded, savedPlaces]);
 
+    // Keep clock interval independent so 2s GPS updates never cancel it
     useEffect(() => {
-        setHomeNowTick(Date.now());
-        const t = setInterval(() => setHomeNowTick(Date.now()), 30_000);
+        const t = setInterval(() => setHomeNowTick(Date.now()), 10_000);
         return () => clearInterval(t);
-    }, [homeDwellMap, placeDwellMap, memberActivityMap]);
+    }, []);
 
     const enrichedMembers3D: FamilyMember3D[] = React.useMemo(
         () =>
@@ -2554,12 +2924,13 @@ export default function FamilyTrackerScreen() {
             )}
 
             {/* Animated Emergency SOS Danger Alert Banner */}
-            {visibleSOSAlert && (
+            {renderedSOSAlert && (
                 <Animated.View
                     style={[
                         styles.dangerAlertBanner,
                         {
                             top: insets.top + (isLocalOnline ? 12 : 52),
+                            opacity: dangerBannerOpacity,
                             transform: [
                                 { translateY: dangerBannerAnim },
                                 { scale: dangerPulseAnim },
@@ -2584,11 +2955,11 @@ export default function FamilyTrackerScreen() {
                                 <Ionicons name="warning" size={20} color="#FFFFFF" />
                             </Animated.View>
                             <Text style={styles.dangerAlertHeading}>
-                                {visibleSOSAlert.relationship === 'You' ? '🚨 YOUR SOS IS ACTIVE' : '🚨 FAMILY MEMBER IN DANGER!'}
+                                {renderedSOSAlert.relationship === 'You' ? '🚨 YOUR SOS IS ACTIVE' : '🚨 FAMILY MEMBER IN DANGER!'}
                             </Text>
                         </View>
                         <TouchableOpacity
-                            onPress={() => setDismissedSOSIds((prev) => [...prev, visibleSOSAlert.id])}
+                            onPress={() => setDismissedSOSIds((prev) => [...prev, renderedSOSAlert.id])}
                             style={styles.dangerDismissBtn}
                             hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
                         >
@@ -2598,12 +2969,12 @@ export default function FamilyTrackerScreen() {
 
                     <View style={styles.dangerMemberRow}>
                         <View style={styles.dangerAvatarBadge}>
-                            {visibleSOSAlert.avatarUrl ? (
-                                <Image source={{ uri: visibleSOSAlert.avatarUrl }} style={styles.dangerAvatarImg} />
+                            {renderedSOSAlert.avatarUrl ? (
+                                <Image source={{ uri: renderedSOSAlert.avatarUrl }} style={styles.dangerAvatarImg} />
                             ) : (
                                 <View style={styles.dangerAvatarFallback}>
                                     <Text style={styles.dangerAvatarInitial}>
-                                        {visibleSOSAlert.name ? visibleSOSAlert.name.charAt(0).toUpperCase() : '?'}
+                                        {renderedSOSAlert.name ? renderedSOSAlert.name.charAt(0).toUpperCase() : '?'}
                                     </Text>
                                 </View>
                             )}
@@ -2614,12 +2985,12 @@ export default function FamilyTrackerScreen() {
 
                         <View style={styles.dangerInfoCol}>
                             <Text style={styles.dangerMemberName} numberOfLines={1}>
-                                {visibleSOSAlert.name} {visibleSOSAlert.relationship === 'You' ? '(You)' : ''}
+                                {renderedSOSAlert.name} {renderedSOSAlert.relationship === 'You' ? '(You)' : ''}
                             </Text>
                             <Text style={styles.dangerMetaText} numberOfLines={1}>
-                                ⚠️ SOS Active • {formatFromAgo(visibleSOSAlert.triggeredAt)}
-                                {visibleSOSAlert.battery != null && visibleSOSAlert.battery > 0
-                                    ? ` • 🔋 ${Math.round(visibleSOSAlert.battery > 1 ? visibleSOSAlert.battery : visibleSOSAlert.battery * 100)}%`
+                                ⚠️ SOS Active • {formatFromAgo(renderedSOSAlert.triggeredAt)}
+                                {renderedSOSAlert.battery != null && renderedSOSAlert.battery > 0
+                                    ? ` • 🔋 ${Math.round(renderedSOSAlert.battery > 1 ? renderedSOSAlert.battery : renderedSOSAlert.battery * 100)}%`
                                     : ''}
                             </Text>
                         </View>
@@ -2630,8 +3001,8 @@ export default function FamilyTrackerScreen() {
                             style={styles.dangerActionBtnLocate}
                             activeOpacity={0.8}
                             onPress={() => {
-                                if (visibleSOSAlert.lat && visibleSOSAlert.lng) {
-                                    focusOnMember(visibleSOSAlert.lat, visibleSOSAlert.lng, visibleSOSAlert.userId, visibleSOSAlert.name, visibleSOSAlert.triggeredAt);
+                                if (renderedSOSAlert.lat && renderedSOSAlert.lng) {
+                                    focusOnMember(renderedSOSAlert.lat, renderedSOSAlert.lng, renderedSOSAlert.userId, renderedSOSAlert.name, renderedSOSAlert.triggeredAt);
                                 }
                             }}
                         >
@@ -2639,7 +3010,7 @@ export default function FamilyTrackerScreen() {
                             <Text style={styles.dangerActionBtnLocateText}>Locate</Text>
                         </TouchableOpacity>
 
-                        {visibleSOSAlert.relationship === 'You' ? (
+                        {renderedSOSAlert.relationship === 'You' ? (
                             <TouchableOpacity
                                 style={styles.dangerActionBtnSafe}
                                 activeOpacity={0.85}
@@ -2654,11 +3025,11 @@ export default function FamilyTrackerScreen() {
                                     style={styles.dangerActionBtnRoute}
                                     activeOpacity={0.85}
                                     onPress={() => {
-                                        if (visibleSOSAlert.lat && visibleSOSAlert.lng) {
+                                        if (renderedSOSAlert.lat && renderedSOSAlert.lng) {
                                             startTurnByTurnNavigation(
-                                                { latitude: visibleSOSAlert.lat, longitude: visibleSOSAlert.lng },
-                                                visibleSOSAlert.name,
-                                                visibleSOSAlert.userId
+                                                { latitude: renderedSOSAlert.lat, longitude: renderedSOSAlert.lng },
+                                                renderedSOSAlert.name,
+                                                renderedSOSAlert.userId
                                             );
                                         }
                                     }}
@@ -2667,13 +3038,13 @@ export default function FamilyTrackerScreen() {
                                     <Text style={styles.dangerActionBtnRouteText}>Rescue Route</Text>
                                 </TouchableOpacity>
 
-                                {visibleSOSAlert.phone ? (
+                                {renderedSOSAlert.phone ? (
                                     <TouchableOpacity
                                         style={styles.dangerActionBtnCall}
                                         activeOpacity={0.8}
                                         onPress={() => {
-                                            if (visibleSOSAlert.phone) {
-                                                Linking.openURL(`tel:${visibleSOSAlert.phone}`);
+                                            if (renderedSOSAlert.phone) {
+                                                Linking.openURL(`tel:${renderedSOSAlert.phone}`);
                                             }
                                         }}
                                     >
@@ -2686,6 +3057,75 @@ export default function FamilyTrackerScreen() {
                     </View>
                 </Animated.View>
             )}
+
+            {/* Floating Place Arrival/Departure Alert Popup */}
+            {placeAlertBanner && !visibleSOSAlert && (
+                <Animated.View
+                    style={[
+                        styles.placePopupCard,
+                        {
+                            top: insets.top + (isLocalOnline ? 56 : 94),
+                            opacity: placeBannerOpacity,
+                            transform: [
+                                { translateY: placeBannerAnim },
+                                { scale: placeBannerScale },
+                            ],
+                        },
+                    ]}
+                >
+                    <View
+                        style={[
+                            styles.placePopupIconWrap,
+                            { backgroundColor: getPresetForCategory(placeAlertBanner.placeCategory || 'other').color },
+                        ]}
+                    >
+                        <Ionicons
+                            name={getPresetForCategory(placeAlertBanner.placeCategory || 'other').icon as any}
+                            size={20}
+                            color="#FFFFFF"
+                        />
+                    </View>
+
+                    <View style={styles.placePopupTextCol}>
+                        <Text style={styles.placePopupTitle} numberOfLines={1}>
+                            {placeAlertBanner.memberName || 'Family Member'}{' '}
+                            {placeAlertBanner.eventType === 'left' ? 'left' : 'arrived at'}{' '}
+                            {placeAlertBanner.placeLabel}
+                        </Text>
+                        <Text style={styles.placePopupSub} numberOfLines={1}>
+                            {formatFromAgo(new Date(placeAlertBanner.timestampMs).toISOString())} • Circle Place Alert
+                        </Text>
+                    </View>
+
+                    {typeof placeAlertBanner.lat === 'number' && typeof placeAlertBanner.lng === 'number' && (
+                        <TouchableOpacity
+                            style={styles.placePopupLocateBtn}
+                            activeOpacity={0.8}
+                            onPress={() => {
+                                focusOnMember(
+                                    placeAlertBanner.lat!,
+                                    placeAlertBanner.lng!,
+                                    placeAlertBanner.userId,
+                                    placeAlertBanner.memberName,
+                                    new Date(placeAlertBanner.timestampMs).toISOString()
+                                );
+                                dismissMapPlacePopup();
+                            }}
+                        >
+                            <Text style={styles.placePopupLocateText}>Locate</Text>
+                        </TouchableOpacity>
+                    )}
+
+                    <TouchableOpacity
+                        style={styles.placePopupCloseBtn}
+                        onPress={dismissMapPlacePopup}
+                        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    >
+                        <Ionicons name="close" size={16} color="#64748B" />
+                    </TouchableOpacity>
+                </Animated.View>
+            )}
+
             {!isLocalOnline && (
                 <View style={[styles.floatingOfflineBanner, { top: insets.top + 8 }]}>
                     <View style={styles.offlinePulseDot} />
@@ -2777,12 +3217,18 @@ export default function FamilyTrackerScreen() {
                     selectedMemberId={selectedMemberId}
                     navigationRoute={navigationRoute}
                     onSelectMember={(m) => {
-                        setSelectedMemberId(m ? m.id : null);
-                        expandCard();
+                        if (m) {
+                            setSelectedMemberId(m.id);
+                            peekMemberSheet();
+                        } else {
+                            setSelectedMemberId(null);
+                            expandCard();
+                        }
                     }}
                     onCancelFocus={() => {
                         setSelectedMemberId(null);
                         setNavigationRoute(null);
+                        expandCard();
                     }}
                     onMapInteraction={collapseCard}
                     showMemberStrip={false}
@@ -2828,7 +3274,7 @@ export default function FamilyTrackerScreen() {
                 style={[
                     styles.bottomCard,
                     {
-                        transform: [{ translateY }],
+                        transform: [{ translateY: sheetTranslateY }],
                         paddingBottom: Math.max(insets.bottom, 16) + Spacing.xs,
                     },
                 ]}
@@ -2839,13 +3285,23 @@ export default function FamilyTrackerScreen() {
                     }
                 }}
             >
-                {/* Drag Handle & Toggle Header */}
-                <TouchableOpacity
+                {/* Draggable Middle Gray Handle & Header */}
+                <View
                     style={styles.cardHeaderHandle}
-                    onPress={toggleCollapse}
-                    activeOpacity={0.7}
+                    onLayout={(e) => {
+                        const h = e.nativeEvent.layout.height;
+                        if (h > 0 && Math.abs(h - headerHandleHeight) > 2) {
+                            setHeaderHandleHeight(h);
+                        }
+                    }}
+                    {...sheetPanResponder.panHandlers}
                 >
-                    <View style={styles.handleBar} />
+                    <View
+                        style={[
+                            styles.handleBar,
+                            isDraggingSheet && styles.handleBarActive,
+                        ]}
+                    />
                     <View style={styles.cardHeaderRow}>
                         <View style={styles.cardHeaderLeft}>
                             <View style={[
@@ -2855,11 +3311,7 @@ export default function FamilyTrackerScreen() {
                             <Text style={styles.cardHeaderTitle} numberOfLines={1}>
                                 {navigationRoute
                                     ? `Navigating • ${navigationRoute.label}`
-                                    : selectedMember
-                                        ? selectedMemberStatus?.isActive
-                                            ? `Viewing ${selectedMember.name.split(' ')[0]} • Active`
-                                            : `Viewing ${selectedMember.name.split(' ')[0]} • Inactive (${selectedMemberStatus?.timeAgo})`
-                                        : 'Family Members'}
+                                    : 'Family Members'}
                             </Text>
                             <View style={styles.countBadge}>
                                 <Text style={styles.countBadgeText}>
@@ -2870,16 +3322,18 @@ export default function FamilyTrackerScreen() {
 
                         <View style={styles.cardHeaderRight}>
                             <Text style={styles.collapseHintText}>
-                                {isCollapsed ? (navigationRoute ? 'Controls' : selectedMember ? 'Show Actions' : 'Show List') : 'Expand Map'}
+                                {sheetMode === 'expanded'
+                                    ? (selectedMember ? 'Swipe Down' : 'Expand Map')
+                                    : (navigationRoute ? 'Controls' : selectedMember ? 'More Actions' : 'Show List')}
                             </Text>
                             <Ionicons
-                                name={isCollapsed ? 'chevron-up' : 'chevron-down'}
+                                name={sheetMode === 'expanded' ? 'chevron-down' : 'chevron-up'}
                                 size={18}
                                 color={Colors.textMuted}
                             />
                         </View>
                     </View>
-                </TouchableOpacity>
+                </View>
 
                 {/* If navigating: dedicated Turn-by-Turn Bottom Controls */}
                 {navigationRoute ? (
@@ -2953,9 +3407,15 @@ export default function FamilyTrackerScreen() {
                         isLocalOnline={isLocalOnline}
                         myLocation={myLocation}
                         userBattery={userBattery}
+                        onSafeCheckLayout={(bottomY: number) => {
+                            if (bottomY > 0 && Math.abs(bottomY - safeCheckBottomY) > 2) {
+                                setSafeCheckBottomY(bottomY);
+                            }
+                        }}
                         onClose={() => {
                             setSelectedMemberId(null);
                             setNavigationRoute(null);
+                            expandCard();
                         }}
                         onCheckIn={handleCheckIn}
                         onSendSMSCheckIn={handleSendSMSCheckIn}
@@ -3024,6 +3484,7 @@ export default function FamilyTrackerScreen() {
                             horizontal
                             showsHorizontalScrollIndicator={false}
                             data={sortedFamilyMembers}
+                            extraData={{ homeNowTick, homeDwellMap, placeDwellMap, memberActivityMap }}
                             keyExtractor={(item) => item.id}
                             contentContainerStyle={styles.familyList}
                             renderItem={({ item, index }) => {
@@ -3509,6 +3970,10 @@ const styles = StyleSheet.create({
         backgroundColor: '#CBD5E1',
         alignSelf: 'center',
         marginBottom: 8,
+    },
+    handleBarActive: {
+        width: 48,
+        backgroundColor: '#94A3B8',
     },
     cardHeaderRow: {
         flexDirection: 'row',
@@ -4205,5 +4670,59 @@ const styles = StyleSheet.create({
         color: '#DC2626',
         fontWeight: '800',
         fontSize: 9.5,
+    },
+    placePopupCard: {
+        position: 'absolute',
+        left: 16,
+        right: 16,
+        zIndex: 9985,
+        backgroundColor: '#FFFFFF',
+        borderRadius: 18,
+        padding: 12,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 10,
+        borderWidth: 1,
+        borderColor: '#E2E8F0',
+        shadowColor: '#0F172A',
+        shadowOffset: { width: 0, height: 6 },
+        shadowOpacity: 0.18,
+        shadowRadius: 12,
+        elevation: 10,
+    },
+    placePopupIconWrap: {
+        width: 38,
+        height: 38,
+        borderRadius: 12,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    placePopupTextCol: {
+        flex: 1,
+    },
+    placePopupTitle: {
+        fontSize: 13.5,
+        fontWeight: '800',
+        color: '#0F172A',
+    },
+    placePopupSub: {
+        fontSize: 11.5,
+        fontWeight: '600',
+        color: '#64748B',
+        marginTop: 2,
+    },
+    placePopupLocateBtn: {
+        backgroundColor: '#EEF2FF',
+        paddingHorizontal: 11,
+        paddingVertical: 6,
+        borderRadius: 999,
+    },
+    placePopupLocateText: {
+        color: '#4F46E5',
+        fontSize: 12,
+        fontWeight: '800',
+    },
+    placePopupCloseBtn: {
+        padding: 4,
     },
 });
