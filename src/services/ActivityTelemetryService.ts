@@ -112,6 +112,7 @@ interface OwnActivityPersistedState {
   candidateMovementMode: MovementMode;
   candidateMovementCount: number;
   lastMovementPushByMode: Record<string, number>;
+  recentSamples?: MotionSample[];
 }
 
 interface TrackedZone {
@@ -172,6 +173,115 @@ export function classifyMovementSpeed(speedMs?: number | null): {
     return { mode: 'walking', speedKmh: Math.max(speedKmh, 3) };
   }
   return { mode: 'stationary', speedKmh: 0 };
+}
+
+export interface MotionSample {
+  lat: number;
+  lng: number;
+  speedMs: number;
+  accuracyM: number;
+  timestampMs: number;
+}
+
+const WALKING_DERIVED_MIN_MS = 0.45; // ~1.6 km/h (captures slow/casual walking)
+const TRANSPORT_DERIVED_MIN_MS = 3.6; // ~13.0 km/h (tricycle, jeepney, car)
+const MOVEMENT_HOLD_GRACE_MS = 30_000; // Keep walking/transit active during 30s traffic stops
+const MAX_MOTION_SAMPLES = 6;
+const MOTION_WINDOW_MS = 14_000;
+
+// In-memory sliding window for both self and family peers
+const peerMotionSamplesMap: Record<string, MotionSample[]> = {};
+const peerLastMovingModeMap: Record<
+  string,
+  { mode: 'walking' | 'transport'; speedKmh: number; confirmedAtMs: number }
+> = {};
+
+/**
+ * Computes movement mode & speed by fusing hardware Doppler speed with
+ * accuracy-compensated GPS displacement over a sliding time window.
+ */
+export function resolveFusedMovement(
+  userId: string,
+  sample: MotionSample,
+  previousSamples?: MotionSample[]
+): {
+  mode: MovementMode;
+  speedKmh: number;
+  updatedSamples: MotionSample[];
+} {
+  const history = [...(previousSamples ?? peerMotionSamplesMap[userId] ?? [])];
+
+  // Append sample only if timestamp advanced
+  const last = history[history.length - 1];
+  if (!last || sample.timestampMs > last.timestampMs) {
+    history.push(sample);
+  } else if (last) {
+    history[history.length - 1] = sample;
+  }
+
+  // Keep samples inside the rolling 14s window
+  const cutoff = sample.timestampMs - MOTION_WINDOW_MS;
+  const windowed = history
+    .filter((s) => s.timestampMs >= cutoff)
+    .slice(-MAX_MOTION_SAMPLES);
+  peerMotionSamplesMap[userId] = windowed;
+
+  // 1. Hardware Doppler speed (when valid and reliable)
+  const accValid = !Number.isFinite(sample.accuracyM) || sample.accuracyM <= 45;
+  const dopplerMs =
+    accValid && Number.isFinite(sample.speedMs) && sample.speedMs > 0
+      ? sample.speedMs
+      : 0;
+
+  // 2. Derived displacement speed across oldest -> newest sample in window
+  let derivedMs = 0;
+  if (windowed.length >= 2) {
+    const first = windowed[0];
+    const dtSec = (sample.timestampMs - first.timestampMs) / 1000;
+    if (dtSec >= 1.5) {
+      const rawDist = calculateDistanceMeters(first.lat, first.lng, sample.lat, sample.lng);
+      // Subtract accuracy noise floor so stationary GPS drift doesn't trigger false movement
+      const noiseFloor = Math.min(18, Math.max(3.5, ((first.accuracyM || 8) + (sample.accuracyM || 8)) * 0.35));
+      const netDist = Math.max(0, rawDist - noiseFloor);
+      derivedMs = netDist / dtSec;
+    }
+  }
+
+  const effectiveMs = Math.max(dopplerMs, derivedMs);
+  const rawKmh = Math.round(effectiveMs * 3.6);
+
+  if (effectiveMs >= TRANSPORT_DERIVED_MIN_MS) {
+    const speedKmh = Math.max(rawKmh, 14);
+    peerLastMovingModeMap[userId] = {
+      mode: 'transport',
+      speedKmh,
+      confirmedAtMs: sample.timestampMs,
+    };
+    return { mode: 'transport', speedKmh, updatedSamples: windowed };
+  }
+
+  if (effectiveMs >= WALKING_DERIVED_MIN_MS) {
+    const speedKmh = Math.max(rawKmh, 2);
+    peerLastMovingModeMap[userId] = {
+      mode: 'walking',
+      speedKmh,
+      confirmedAtMs: sample.timestampMs,
+    };
+    return { mode: 'walking', speedKmh, updatedSamples: windowed };
+  }
+
+  // 3. Grace hold: if recently confirmed walking/transport (e.g. red light or slow crowd),
+  // hold the mode for up to 30s before flipping back to stationary
+  const held = peerLastMovingModeMap[userId];
+  if (held && sample.timestampMs - held.confirmedAtMs <= MOVEMENT_HOLD_GRACE_MS) {
+    return {
+      mode: held.mode,
+      speedKmh: held.speedKmh,
+      updatedSamples: windowed,
+    };
+  }
+
+  return { mode: 'stationary', speedKmh: 0, updatedSamples: windowed };
 }
 
 export function formatAtPlaceDuration(
@@ -769,7 +879,18 @@ async function runOwnActivityEvaluation(params: {
   // 2. Speed / Movement Mode Detection (Walking vs Transportation)
   const accValid = typeof accuracyM !== 'number' || !Number.isFinite(accuracyM) || accuracyM <= 65;
   if (accValid) {
-    const { mode: sampledMode, speedKmh } = classifyMovementSpeed(speedMs);
+    const { mode: sampledMode, speedKmh, updatedSamples } = resolveFusedMovement(
+      userId,
+      {
+        lat,
+        lng,
+        speedMs: typeof speedMs === 'number' && speedMs > 0 ? speedMs : 0,
+        accuracyM: typeof accuracyM === 'number' ? accuracyM : 8,
+        timestampMs: nowMs,
+      },
+      state.recentSamples
+    );
+    state.recentSamples = updatedSamples;
     if (sampledMode === state.candidateMovementMode) {
       state.candidateMovementCount += 1;
     } else {
@@ -1033,6 +1154,10 @@ export function syncAllPlaceDwellMap(
  * shown across avatar pins, floating map dialogues, member list cards, and action sheets.
  */
 export function getMemberLiveActivityStatus(params: {
+  userId?: string;
+  latitude?: number;
+  longitude?: number;
+  accuracyM?: number | null;
   isSOS?: boolean;
   isOnline: boolean;
   updatedAt?: string | null;
@@ -1043,6 +1168,10 @@ export function getMemberLiveActivityStatus(params: {
   nowMs?: number;
 }): MemberComputedStatus {
   const {
+    userId,
+    latitude,
+    longitude,
+    accuracyM,
     isSOS,
     isOnline,
     updatedAt,
@@ -1099,8 +1228,34 @@ export function getMemberLiveActivityStatus(params: {
     };
   }
 
-  // 2. Live Movement / Speed Detection (Transportation vs Walking)
-  const { mode, speedKmh } = classifyMovementSpeed(speedMs);
+  // 2. Fused Movement / Speed Detection (Doppler + GPS displacement + recent movement hold)
+  const parsedUpdatedMs = updatedAt ? Date.parse(updatedAt) || nowMs : nowMs;
+  const fused =
+    userId && typeof latitude === 'number' && typeof longitude === 'number'
+      ? resolveFusedMovement(userId, {
+          lat: latitude,
+          lng: longitude,
+          speedMs: typeof speedMs === 'number' && speedMs > 0 ? speedMs : 0,
+          accuracyM: typeof accuracyM === 'number' ? accuracyM : 10,
+          timestampMs: parsedUpdatedMs,
+        })
+      : classifyMovementSpeed(speedMs);
+
+  let mode = fused.mode;
+  let speedKmh = fused.speedKmh;
+
+  // Fallback to recent movement broadcast if within 45s and speed sensor reported 0
+  if (
+    mode === 'stationary' &&
+    isOnline &&
+    recentActivity?.kind === 'movement' &&
+    (recentActivity.movementMode === 'walking' || recentActivity.movementMode === 'transport') &&
+    nowMs - recentActivity.timestampMs <= 45_000
+  ) {
+    mode = recentActivity.movementMode;
+    speedKmh = recentActivity.speedKmh ?? (mode === 'transport' ? 18 : 4);
+  }
+
   const recentLeftNote =
     recentActivity?.kind === 'place' &&
     recentActivity.eventType === 'left' &&

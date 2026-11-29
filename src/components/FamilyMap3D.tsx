@@ -32,6 +32,7 @@ export interface FamilyMember3D {
   badgeKind?: string;
   badgeColor?: string;
   statusIcon?: string;
+  statusArrivedAtMs?: number | null;
 }
 
 export interface FamilyMap3DHandle {

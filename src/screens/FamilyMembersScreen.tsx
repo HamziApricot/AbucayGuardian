@@ -17,26 +17,57 @@ import { useAuth } from '../context/AuthContext';
 import { FamilyMember } from '../types';
 import { getTrackingStatus, formatFromAgo } from '../utils/tracking';
 
-const RELATIONSHIPS = ['Parent', 'Sibling', 'Child', 'Spouse', 'Relative', 'Friend', 'Other'];
-const CATEGORY_TABS = ['All', 'Parent', 'Sibling', 'Child', 'Spouse', 'Relative', 'Friend', 'Other'];
+const RELATIONSHIPS = [
+    'Parent (Mom / Dad)',
+    'Spouse / Partner',
+    'Child (Son / Daughter)',
+    'Sibling (Brother / Sister)',
+    'Grandparent',
+    'Aunt / Uncle',
+    'Cousin',
+    'Relative',
+    'Guardian / Caregiver',
+    'Household Member',
+    'Friend',
+    'Other',
+];
+const CATEGORY_TABS = ['All', ...RELATIONSHIPS];
 
 const RELATIONSHIP_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
+    'Parent (Mom / Dad)': 'shield-checkmark',
+    'Spouse / Partner': 'heart',
+    'Child (Son / Daughter)': 'happy',
+    'Sibling (Brother / Sister)': 'people',
+    Grandparent: 'accessibility',
+    'Aunt / Uncle': 'person-circle',
+    Cousin: 'people-circle',
+    Relative: 'home',
+    'Guardian / Caregiver': 'medkit',
+    'Household Member': 'bed',
     Spouse: 'heart',
     Parent: 'shield-checkmark',
     Child: 'happy',
     Sibling: 'people',
-    Relative: 'home',
     Friend: 'hand-left',
     Other: 'person',
 };
 
 const getRelColor = (rel: string) => {
     const map: Record<string, string> = {
+        'Parent (Mom / Dad)': '#0284C7',
+        'Spouse / Partner': '#E11D48',
+        'Child (Son / Daughter)': '#16A34A',
+        'Sibling (Brother / Sister)': '#7C3AED',
+        Grandparent: '#9333EA',
+        'Aunt / Uncle': '#0891B2',
+        Cousin: '#2563EB',
+        Relative: '#D97706',
+        'Guardian / Caregiver': '#DC2626',
+        'Household Member': '#0D9488',
         Spouse: '#E11D48',
         Parent: '#0284C7',
         Child: '#16A34A',
         Sibling: '#7C3AED',
-        Relative: '#D97706',
         Friend: '#0D9488',
         Other: '#64748B',
     };
@@ -100,7 +131,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
     const [modalVisible, setModalVisible] = useState(false);
     const [pairingMode, setPairingMode] = useState<'scan' | 'code' | 'display' | null>(null);
     const [scannedCode, setScannedCode] = useState('');
-    const [relationship, setRelationship] = useState('Parent');
+    const [relationship, setRelationship] = useState('Parent (Mom / Dad)');
     const [saving, setSaving] = useState(false);
 
     // Edit Relationship State
@@ -424,9 +455,11 @@ export default function FamilyMembersScreen({ navigation }: any) {
         if (selectedCategory === 'All') {
             return sortedMembers;
         }
-        return sortedMembers.filter(
-            (m) => (m.relationship || 'Other').toLowerCase() === selectedCategory.toLowerCase()
-        );
+        return sortedMembers.filter((m) => {
+            const rel = (m.relationship || 'Other').toLowerCase();
+            const cat = selectedCategory.toLowerCase();
+            return rel === cat || cat.startsWith(`${rel} `);
+        });
     }, [sortedMembers, selectedCategory]);
 
     // Active count for header status

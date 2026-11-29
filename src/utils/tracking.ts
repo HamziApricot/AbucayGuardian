@@ -29,6 +29,22 @@ export function formatFromAgo(updatedAt?: string | null): string {
 }
 
 /**
+ * Formats an arrival timestamp into a concise "Since: 2:15 PM" (or "Since: Nov 28, 2:15 PM") string.
+ */
+export function formatSinceClockTime(sinceMs: number): string {
+    const d = new Date(sinceMs);
+    const now = new Date();
+    const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const sameDay =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+    if (sameDay) return `Since: ${timeStr}`;
+    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `Since: ${dateStr}, ${timeStr}`;
+}
+
+/**
  * Calculates whether a family member's tracking is active (updated within 5 minutes)
  * and formats the duration of inactivity.
  */

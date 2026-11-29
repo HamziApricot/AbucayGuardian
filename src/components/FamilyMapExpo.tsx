@@ -3,11 +3,12 @@ import { StyleSheet, View, Text, TouchableOpacity, Alert, Platform, Animated, Ea
 import { Ionicons } from '@expo/vector-icons';
 import { HeadingBeamSvg, AvatarPinHub, BatteryPinStack } from './MarkerVisuals';
 import MapView, { Marker, Polyline, Circle, UrlTile } from './Map';
-import { getTrackingStatus } from '../utils/tracking';
+import { getTrackingStatus, formatSinceClockTime } from '../utils/tracking';
 import { fetchAndCacheSafetyPOIs, INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
 import { Colors } from '../constants/theme';
 import type { FamilyMember3D, FamilyMap3DHandle, FamilyMap3DProps } from './FamilyMap3D';
 import { formatAtHomeDuration } from '../services/HomeService';
+import { useAdaptiveMemberCoordinates } from '../utils/smoothLocation';
 import { MapLayerPickerModal, type MapLayerMode } from './MapLayerPickerModal';
 import { WindParticleOverlay } from './WindParticleOverlay';
 import { WeatherHUD, type WeatherDisplayMode } from './WeatherHUD';
@@ -164,9 +165,9 @@ const AnimatedFamilyMarker: React.FC<{
   const isSOS = Boolean(member.isSOS);
 
   // 1. Marker Entrance Drop-In Animation (useNativeDriver: false so react-native-maps renders into Bitmap on Android)
-  const markerScale = useRef(new Animated.Value(0.1)).current;
-  const markerOpacity = useRef(new Animated.Value(0)).current;
-  const markerTranslateY = useRef(new Animated.Value(-24)).current;
+  const markerScale = useRef(new Animated.Value(0.88)).current;
+  const markerOpacity = useRef(new Animated.Value(1)).current;
+  const markerTranslateY = useRef(new Animated.Value(-10)).current;
 
   // 2. Avatar Selection Scale Animation
   const avatarScale = useRef(new Animated.Value(isSOS ? 1.25 : isSelected ? 1.15 : 1)).current;
@@ -315,16 +316,14 @@ const AnimatedFamilyMarker: React.FC<{
     ? 'Fair'
     : 'Good';
 
-  // When GPS coordinates, speed, battery, charging, heading, or SOS status update, unfreeze tracksViewChanges
+  // When speed, battery, charging, heading, or SOS status update, unfreeze tracksViewChanges
   useEffect(() => {
     setTracksViewChanges(true);
     const timer = setTimeout(() => {
       setTracksViewChanges(false);
-    }, 450);
+    }, 350);
     return () => clearTimeout(timer);
   }, [
-    member.latitude,
-    member.longitude,
     member.avatarUrl,
     member.speed,
     member.batteryLevel,
@@ -422,17 +421,19 @@ const AnimatedFamilyMarker: React.FC<{
                       <Text style={[styles.atHomePillText, { color: statusAccent }]}>{displayStatusLabel}</Text>
                     </View>
                   )}
-                  {(isSOS || isSelf || status.isActive || member.statusKind !== 'offline' || batteryPct !== null) && (
+                  {(isSOS || isSelf || status.isActive || member.statusKind !== 'offline' || batteryPct !== null || (member.statusArrivedAtMs ?? member.atHomeSinceMs) != null) && (
                     <Text style={[styles.metaText, isSOS && styles.metaTextDanger]}>
                       {isSOS
                         ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-                        : isSelf
-                        ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                        : status.isActive
-                          ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                          : member.statusKind === 'offline'
-                            ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
-                            : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
+                        : (member.statusArrivedAtMs ?? member.atHomeSinceMs) != null
+                          ? formatSinceClockTime((member.statusArrivedAtMs ?? member.atHomeSinceMs)!)
+                          : isSelf
+                          ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                          : status.isActive
+                            ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                            : member.statusKind === 'offline'
+                              ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
+                              : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
                     </Text>
                   )}
                 </>
@@ -512,6 +513,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
     const [showLayerMenu, setShowLayerMenu] = useState(false);
     const [isAutoSatellite, setIsAutoSatellite] = useState<boolean>(false);
     const [showStatusPills, setShowStatusPills] = useState<boolean>(true);
+    const smoothCoords = useAdaptiveMemberCoordinates(members);
     const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
       members[0]?.id ?? null
     );
@@ -907,13 +909,18 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
             const isSelected = member.id === activeSelectedId || isTarget || (isNavigating && isSelf);
             const status = getTrackingStatus(member.lastUpdated, true);
             const markerColor = member.isSOS ? '#DC2626' : isSelf ? '#2563EB' : isTarget ? '#10B981' : (member.color || Colors.tracker);
+            const [smoothLng, smoothLat] = smoothCoords[member.id] ?? [member.longitude, member.latitude];
+            const smoothedMember =
+              smoothLat === member.latitude && smoothLng === member.longitude
+                ? member
+                : { ...member, latitude: smoothLat, longitude: smoothLng };
 
             return (
               <React.Fragment key={`member-group-${member.id}`}>
                 {/* Regular selection accuracy circle */}
                 {isSelected && !member.isSOS && (
                   <Circle
-                    center={{ latitude: member.latitude, longitude: member.longitude }}
+                    center={{ latitude: smoothLat, longitude: smoothLng }}
                     radius={Math.max(5, Math.min(member.accuracy || 15, 100))}
                     fillColor={isSelf ? 'rgba(37, 99, 235, 0.12)' : 'rgba(16, 185, 129, 0.12)'}
                     strokeColor={isSelf ? 'rgba(37, 99, 235, 0.35)' : 'rgba(16, 185, 129, 0.35)'}
@@ -927,7 +934,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                   <>
                     <Circle
                       key={`danger-circle-outer-${member.id}`}
-                      center={{ latitude: member.latitude, longitude: member.longitude }}
+                      center={{ latitude: smoothLat, longitude: smoothLng }}
                       radius={dangerPulseRadius}
                       fillColor="rgba(220, 38, 38, 0.20)"
                       strokeColor="#DC2626"
@@ -936,7 +943,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                     />
                     <Circle
                       key={`danger-circle-inner-${member.id}`}
-                      center={{ latitude: member.latitude, longitude: member.longitude }}
+                      center={{ latitude: smoothLat, longitude: smoothLng }}
                       radius={Math.max(12, Math.round(dangerPulseRadius * 0.45))}
                       fillColor="rgba(239, 68, 68, 0.35)"
                       strokeColor="#991B1B"
@@ -945,7 +952,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                     />
                     <Marker
                       key={`danger-radar-${member.id}`}
-                      coordinate={{ latitude: member.latitude, longitude: member.longitude }}
+                      coordinate={{ latitude: smoothLat, longitude: smoothLng }}
                       anchor={{ x: 0.5, y: 0.5 }}
                       flat={true}
                       zIndex={98}
@@ -960,7 +967,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                 {member.heading != null && !isNaN(member.heading) && (
                   <Marker
                     key={`flat-heading-${member.id}`}
-                    coordinate={{ latitude: member.latitude, longitude: member.longitude }}
+                    coordinate={{ latitude: smoothLat, longitude: smoothLng }}
                     anchor={{ x: 0.5, y: 0.5 }}
                     flat={true}
                     rotation={member.heading}
@@ -979,7 +986,7 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
 
                 <AnimatedFamilyMarker
                   key={`animated-marker-${member.id}`}
-                  member={member}
+                  member={smoothedMember}
                   isSelected={Boolean(isSelected)}
                   isSelf={isSelf}
                   isTarget={Boolean(isTarget)}
@@ -1266,8 +1273,8 @@ const styles = StyleSheet.create({
     elevation: 2,
   },
   flatHeadingContainer: {
-    width: 136,
-    height: 136,
+    width: 184,
+    height: 184,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: 'transparent',

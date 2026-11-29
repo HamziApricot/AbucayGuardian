@@ -5,54 +5,54 @@ import Svg, { Defs, RadialGradient, Stop, Path, Circle, Ellipse } from 'react-na
 
 /**
  * Multi-layered compass beam cone (wide soft FOV ambient + focused center ray)
- * and beveled 3D directional pointer rendered outside the avatar halo within a 136x136 canvas.
+ * and beveled 3D directional pointer extended outside the avatar halo within a 184x184 canvas.
  */
 export const HeadingBeamSvg: React.FC<{
   color: string;
   gradientId: string;
 }> = React.memo(({ color, gradientId }) => (
-  <Svg width={136} height={136} viewBox="0 0 136 136">
+  <Svg width={184} height={184} viewBox="0 0 184 184">
     <Defs>
       <RadialGradient
         id={`${gradientId}-outer`}
-        cx="68"
-        cy="68"
-        r="63"
+        cx="92"
+        cy="92"
+        r="88"
         gradientUnits="userSpaceOnUse"
       >
-        <Stop offset="0.46" stopColor={color} stopOpacity="0.44" />
-        <Stop offset="0.76" stopColor={color} stopOpacity="0.16" />
+        <Stop offset="0.34" stopColor={color} stopOpacity="0.48" />
+        <Stop offset="0.72" stopColor={color} stopOpacity="0.20" />
         <Stop offset="1" stopColor={color} stopOpacity="0" />
       </RadialGradient>
       <RadialGradient
         id={`${gradientId}-inner`}
-        cx="68"
-        cy="68"
-        r="58"
+        cx="92"
+        cy="92"
+        r="80"
         gradientUnits="userSpaceOnUse"
       >
-        <Stop offset="0.50" stopColor={color} stopOpacity="0.42" />
-        <Stop offset="0.82" stopColor={color} stopOpacity="0.14" />
+        <Stop offset="0.38" stopColor={color} stopOpacity="0.46" />
+        <Stop offset="0.78" stopColor={color} stopOpacity="0.18" />
         <Stop offset="1" stopColor={color} stopOpacity="0" />
       </RadialGradient>
     </Defs>
 
     {/* Soft outer peripheral vision cone (+/- 36 deg) */}
     <Path
-      d="M 50.37 43.73 L 30.97 17.03 A 63 63 0 0 1 105.03 17.03 L 85.63 43.73 A 30 30 0 0 0 50.37 43.73 Z"
+      d="M 74.37 67.73 L 40.27 20.81 A 88 88 0 0 1 143.73 20.81 L 109.63 67.73 A 30 30 0 0 0 74.37 67.73 Z"
       fill={`url(#${gradientId}-outer)`}
     />
 
     {/* Focused inner compass core (+/- 16 deg) */}
     <Path
-      d="M 59.73 39.16 L 52.02 12.24 A 58 58 0 0 1 83.98 12.24 L 76.27 39.16 A 30 30 0 0 0 59.73 39.16 Z"
+      d="M 83.73 63.16 L 69.95 15.10 A 80 80 0 0 1 114.05 15.10 L 100.27 63.16 A 30 30 0 0 0 83.73 63.16 Z"
       fill={`url(#${gradientId}-inner)`}
     />
 
     {/* Precision hairline orbit ring around avatar bezel */}
     <Circle
-      cx="68"
-      cy="68"
+      cx="92"
+      cy="92"
       r="32.5"
       fill="none"
       stroke={color}
@@ -62,13 +62,13 @@ export const HeadingBeamSvg: React.FC<{
 
     {/* Subtle drop shadow under compass chevron */}
     <Path
-      d="M 68 20.5 L 76.2 34 L 68 30.7 L 59.8 34 Z"
+      d="M 92 25.5 L 101.5 41.5 L 92 37.5 L 82.5 41.5 Z"
       fill="rgba(15, 23, 42, 0.24)"
     />
 
-    {/* Crisp white-rimmed beveled compass dart strictly outside the 56x56 bezel */}
+    {/* Crisp white-rimmed beveled compass dart well outside the avatar bezel */}
     <Path
-      d="M 68 19 L 76.2 32.5 L 68 29.2 L 59.8 32.5 Z"
+      d="M 92 24 L 101.5 40 L 92 36 L 82.5 40 Z"
       fill={color}
       stroke="#FFFFFF"
       strokeWidth={2.2}
@@ -77,7 +77,7 @@ export const HeadingBeamSvg: React.FC<{
 
     {/* Subtle 3D specular highlight on left facet */}
     <Path
-      d="M 68 20.6 L 68 28.4 L 61.8 30.8 Z"
+      d="M 92 25.6 L 92 35.1 L 84.7 38.2 Z"
       fill="#FFFFFF"
       fillOpacity={0.28}
     />

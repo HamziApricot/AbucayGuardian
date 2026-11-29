@@ -155,7 +155,7 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
             try {
                 val ctx = reactApplicationContext
                 val color = parseColorSafe(colorHex, Color.parseColor("#2563EB"))
-                val hash = sha256Short("compass_v2|$colorHex")
+                val hash = sha256Short("compass_v3|$colorHex")
                 val iconId = "compass_$hash"
                 val pinsDir = File(ctx.cacheDir, "marker_pins").apply { mkdirs() }
                 val outFile = File(pinsDir, "$iconId.png")
@@ -684,23 +684,23 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
 
     private fun drawCompassBeamBitmap(beamColor: Int): Bitmap {
         val s = SCALE
-        val sizeDp = 136f
+        val sizeDp = 184f
         val size = (sizeDp * s).toInt()
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val cx = size / 2f
         val cy = size / 2f
 
-        val outerR = 64f * s
+        val outerR = 88f * s
         val innerR = 14f * s
         val outerGrad = RadialGradient(
             cx, cy, outerR,
             intArrayOf(
-                withAlpha(beamColor, 130),
-                withAlpha(beamColor, 52),
+                withAlpha(beamColor, 138),
+                withAlpha(beamColor, 62),
                 withAlpha(beamColor, 0)
             ),
-            floatArrayOf(0.18f, 0.65f, 1f),
+            floatArrayOf(0.16f, 0.68f, 1f),
             Shader.TileMode.CLAMP
         )
         val outerRect = RectF(cx - outerR, cy - outerR, cx + outerR, cy + outerR)
@@ -716,15 +716,15 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
         }
         canvas.drawPath(outerCone, conePaint)
 
-        val coreR = 58f * s
+        val coreR = 80f * s
         val coreGrad = RadialGradient(
             cx, cy, coreR,
             intArrayOf(
-                withAlpha(beamColor, 145),
-                withAlpha(beamColor, 44),
+                withAlpha(beamColor, 155),
+                withAlpha(beamColor, 54),
                 withAlpha(beamColor, 0)
             ),
-            floatArrayOf(0.22f, 0.72f, 1f),
+            floatArrayOf(0.20f, 0.74f, 1f),
             Shader.TileMode.CLAMP
         )
         val coreRect = RectF(cx - coreR, cy - coreR, cx + coreR, cy + coreR)
@@ -737,10 +737,10 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
         canvas.drawPath(coreCone, conePaint)
 
         val dartShadow = Path().apply {
-            moveTo(cx, cy - 46f * s)
-            lineTo(cx + 8.5f * s, cy - 32f * s)
-            lineTo(cx, cy - 35.5f * s)
-            lineTo(cx - 8.5f * s, cy - 32f * s)
+            moveTo(cx, cy - 66.5f * s)
+            lineTo(cx + 9.5f * s, cy - 50.5f * s)
+            lineTo(cx, cy - 54.5f * s)
+            lineTo(cx - 9.5f * s, cy - 50.5f * s)
             close()
         }
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -750,10 +750,10 @@ class MarkerBitmapModule(reactContext: ReactApplicationContext) :
         canvas.drawPath(dartShadow, shadowPaint)
 
         val dartPath = Path().apply {
-            moveTo(cx, cy - 47.5f * s)
-            lineTo(cx + 8.5f * s, cy - 33.5f * s)
-            lineTo(cx, cy - 37f * s)
-            lineTo(cx - 8.5f * s, cy - 33.5f * s)
+            moveTo(cx, cy - 68f * s)
+            lineTo(cx + 9.5f * s, cy - 52f * s)
+            lineTo(cx, cy - 56f * s)
+            lineTo(cx - 9.5f * s, cy - 52f * s)
             close()
         }
         val dartFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {

@@ -1,10 +1,11 @@
 import React, { useRef, useState, useEffect, useMemo, useImperativeHandle, forwardRef } from 'react';
 import { StyleSheet, View, Text, TouchableOpacity, Alert, NativeModules, Animated, Easing } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { getTrackingStatus } from '../utils/tracking';
+import { getTrackingStatus, formatSinceClockTime } from '../utils/tracking';
 import { fetchAndCacheSafetyPOIs, INITIAL_SAFETY_GEOJSON } from '../services/SafetyPOIService';
 import type { FamilyMember3D, FamilyMap3DHandle, FamilyMap3DProps } from './FamilyMap3D';
 import { formatAtHomeDuration } from '../services/HomeService';
+import { useAdaptiveMemberCoordinates } from '../utils/smoothLocation';
 import { MapLayerPickerModal, type MapLayerMode } from './MapLayerPickerModal';
 import { WindParticleOverlay } from './WindParticleOverlay';
 import { WeatherHUD, type WeatherDisplayMode } from './WeatherHUD';
@@ -326,114 +327,6 @@ function getMemberVisualSpec(
 }
 
 /**
- * Interpolates live GPS updates over 420ms so markers glide cleanly on location fixes
- * while OpenGL SymbolLayer keeps pan/zoom/rotation locked 1:1 to the map surface.
- */
-function useSmoothMemberCoordinates(members: FamilyMember3D[]): Record<string, [number, number]> {
-  const [coords, setCoords] = useState<Record<string, [number, number]>>(() => {
-    const initial: Record<string, [number, number]> = {};
-    for (const m of members) {
-      if (isValidCoord(m.longitude, m.latitude)) {
-        initial[m.id] = [m.longitude, m.latitude];
-      }
-    }
-    return initial;
-  });
-  const currentRef = useRef<Record<string, [number, number]>>({});
-  const animRef = useRef<
-    Record<string, { startLng: number; startLat: number; targetLng: number; targetLat: number; startMs: number }>
-  >({});
-  const rafRef = useRef<number>(0);
-
-  useEffect(() => {
-    const now = Date.now();
-    let needsImmediateSync = false;
-    let hasActiveTween = false;
-
-    for (const m of members) {
-      if (!isValidCoord(m.longitude, m.latitude)) continue;
-      const existing = currentRef.current[m.id];
-      const targetLng = m.longitude;
-      const targetLat = m.latitude;
-
-      if (!existing) {
-        currentRef.current[m.id] = [targetLng, targetLat];
-        needsImmediateSync = true;
-        continue;
-      }
-
-      const dLng = targetLng - existing[0];
-      const dLat = targetLat - existing[1];
-      if (Math.abs(dLng) < 1e-7 && Math.abs(dLat) < 1e-7) continue;
-
-      if (Math.abs(dLng) > 0.05 || Math.abs(dLat) > 0.05) {
-        delete animRef.current[m.id];
-        currentRef.current[m.id] = [targetLng, targetLat];
-        needsImmediateSync = true;
-      } else {
-        animRef.current[m.id] = {
-          startLng: existing[0],
-          startLat: existing[1],
-          targetLng,
-          targetLat,
-          startMs: now,
-        };
-        hasActiveTween = true;
-      }
-    }
-
-    if (needsImmediateSync) {
-      setCoords({ ...currentRef.current });
-    }
-
-    if (!hasActiveTween && Object.keys(animRef.current).length === 0) {
-      return;
-    }
-
-    const durationMs = 420;
-    const tick = () => {
-      const tNow = Date.now();
-      let stillAnimating = false;
-      const entries = Object.entries(animRef.current);
-
-      for (const [id, anim] of entries) {
-        const progress = Math.min(1, (tNow - anim.startMs) / durationMs);
-        const eased = 1 - Math.pow(1 - progress, 3);
-        currentRef.current[id] = [
-          anim.startLng + (anim.targetLng - anim.startLng) * eased,
-          anim.startLat + (anim.targetLat - anim.startLat) * eased,
-        ];
-        if (progress < 1) {
-          stillAnimating = true;
-        } else {
-          delete animRef.current[id];
-        }
-      }
-
-      setCoords({ ...currentRef.current });
-      if (stillAnimating) {
-        rafRef.current = requestAnimationFrame(tick);
-      } else {
-        rafRef.current = 0;
-      }
-    };
-
-    if (!rafRef.current) {
-      rafRef.current = requestAnimationFrame(tick);
-    }
-
-    return () => {
-      if (rafRef.current) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = 0;
-      }
-    };
-  }, [members]);
-
-  return coords;
-}
-
-/**
  * Text-only ViewAnnotation callout (zero <Image> children, guarded by positive onLayout
  * dimensions and ready styleLoadedTick to prevent Frame-0 Android bitmap snapshot crashes).
  */
@@ -671,17 +564,19 @@ const MemberCalloutAnnotation: React.FC<{
                 </Text>
               </View>
             )}
-            {(isSOS || isSelf || status.isActive || member.statusKind !== 'offline' || batteryPct !== null) && (
+            {(isSOS || isSelf || status.isActive || member.statusKind !== 'offline' || batteryPct !== null || (member.statusArrivedAtMs ?? member.atHomeSinceMs) != null) && (
               <Text style={[styles.metaText, isSOS && { color: '#B91C1C', fontWeight: '700' }]}>
                 {isSOS
                   ? `🚨 SOS DISTRESS ACTIVE • ±${Math.round(member.accuracy || 5)}m${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% (${batteryHealthStr})` : ''}`
-                  : isSelf
-                  ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                  : status.isActive
-                    ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                    : member.statusKind === 'offline'
-                      ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
-                      : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
+                  : (member.statusArrivedAtMs ?? member.atHomeSinceMs) != null
+                    ? formatSinceClockTime((member.statusArrivedAtMs ?? member.atHomeSinceMs)!)
+                    : isSelf
+                    ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                    : status.isActive
+                      ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                      : member.statusKind === 'offline'
+                        ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
+                        : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
               </Text>
             )}
           </Animated.View>
@@ -757,7 +652,16 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const [isLoadingWeather, setIsLoadingWeather] = useState<boolean>(false);
     const [isCameraMoving, setIsCameraMoving] = useState<boolean>(false);
     const [styleLoadedTick, setStyleLoadedTick] = useState<number>(0);
+    const styleLoadedTickRef = useRef<number>(0);
+    styleLoadedTickRef.current = styleLoadedTick;
     const lastEmittedBearingRef = useRef<number>(-17.6);
+
+    const ensureIconInActiveStyle = React.useCallback(async (iconId: string) => {
+      knownIconsRef.current.add(iconId);
+      if (styleLoadedTickRef.current > 0 && NativeMarkerBitmap?.syncCachedIcons) {
+        await NativeMarkerBitmap.syncCachedIcons([iconId]).catch(() => 0);
+      }
+    }, []);
 
     const [markerSprites, setMarkerSprites] = useState<{
       readyIcons: Record<string, true>;
@@ -805,7 +709,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const isWeatherVisible = isControlled ? Boolean(controlledWeatherVisible) : internalWeatherVisible;
     const weatherMode = controlledWeatherMode ?? internalWeatherMode;
     const activeSelectedId = propSelectedId !== undefined ? propSelectedId : internalSelectedId;
-    const smoothCoords = useSmoothMemberCoordinates(members);
+    const smoothCoords = useAdaptiveMemberCoordinates(members);
 
     const firstValidMember = useMemo(
       () => members.find((m) => isValidCoord(m.longitude, m.latitude)),
@@ -939,9 +843,10 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               badgeKind: resolvedBadgeKind,
               badgeColor: resolvedBadgeColor,
             })
-              .then((res) => {
+              .then(async (res) => {
                 if (!isMountedRef.current) return;
-                knownIconsRef.current.add(res.iconId);
+                await ensureIconInActiveStyle(res.iconId);
+                if (!isMountedRef.current) return;
                 setMarkerSprites((prev) => {
                   if (prev.pinIconByMember[member.id]) return prev;
                   return {
@@ -970,14 +875,16 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             badgeKind: resolvedBadgeKind,
             badgeColor: resolvedBadgeColor,
           })
-            .then((res) => {
+            .then(async (res) => {
               if (!isMountedRef.current) return;
+              await ensureIconInActiveStyle(res.iconId);
+              if (!isMountedRef.current) return;
+
               if (inFlightPinSigRef.current[member.id] === fullSig) {
                 delete inFlightPinSigRef.current[member.id];
               }
               committedPinSigRef.current[member.id] = fullSig;
               hasInitialPinRef.current[member.id] = true;
-              knownIconsRef.current.add(res.iconId);
 
               setMarkerSprites((prev) => ({
                 ...prev,
@@ -1008,9 +915,10 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         if (!requestedCompassRef.current.has(spec.beamColor)) {
           requestedCompassRef.current.add(spec.beamColor);
           NativeMarkerBitmap.renderCompassBeam(spec.beamColor)
-            .then((res) => {
+            .then(async (res) => {
               if (!isMountedRef.current) return;
-              knownIconsRef.current.add(res.iconId);
+              await ensureIconInActiveStyle(res.iconId);
+              if (!isMountedRef.current) return;
               setMarkerSprites((prev) => ({
                 ...prev,
                 readyIcons: { ...prev.readyIcons, [res.iconId]: true },
@@ -1022,7 +930,28 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             });
         }
       }
-    }, [members, activeSelectedId, navigationRoute, retryEpoch]);
+    }, [members, activeSelectedId, navigationRoute, retryEpoch, ensureIconInActiveStyle]);
+
+    // Watchdog: if any member still lacks a ready pin bitmap 1.2s after style load, clear stuck locks & retry
+    useEffect(() => {
+      if (styleLoadedTick === 0 || members.length === 0) return;
+      const missing = members.filter((m) => {
+        const iconId = markerSprites.pinIconByMember[m.id];
+        return !iconId || !markerSprites.readyIcons[iconId];
+      });
+      if (missing.length === 0) return;
+
+      const timer = setTimeout(() => {
+        if (!isMountedRef.current) return;
+        for (const m of missing) {
+          delete inFlightPinSigRef.current[m.id];
+          delete committedPinSigRef.current[m.id];
+        }
+        setRetryEpoch((e) => e + 1);
+      }, 1200);
+
+      return () => clearTimeout(timer);
+    }, [styleLoadedTick, members, markerSprites.pinIconByMember, markerSprites.readyIcons]);
 
     // Pre-render shared family Home pins for all members in the circle
     useEffect(() => {
@@ -1041,9 +970,10 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           isSelf: Boolean(home.isSelf),
           accentColor,
         })
-          .then((res) => {
+          .then(async (res) => {
             if (!isMountedRef.current) return;
-            knownIconsRef.current.add(res.iconId);
+            await ensureIconInActiveStyle(res.iconId);
+            if (!isMountedRef.current) return;
             setMarkerSprites((prev) => ({
               ...prev,
               readyIcons: { ...prev.readyIcons, [res.iconId]: true },
@@ -1056,7 +986,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             }
           });
       }
-    }, [familyHomes]);
+    }, [familyHomes, ensureIconInActiveStyle]);
 
     // Pre-render native sprites for user Saved Places (school, work, hospital, custom, etc.)
     useEffect(() => {
@@ -1075,9 +1005,10 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
           label: place.label,
           accentColor,
         })
-          .then((res) => {
+          .then(async (res) => {
             if (!isMountedRef.current) return;
-            knownIconsRef.current.add(res.iconId);
+            await ensureIconInActiveStyle(res.iconId);
+            if (!isMountedRef.current) return;
             setMarkerSprites((prev) => ({
               ...prev,
               readyIcons: { ...prev.readyIcons, [res.iconId]: true },
@@ -1090,7 +1021,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
             }
           });
       }
-    }, [savedPlaces]);
+    }, [savedPlaces, ensureIconInActiveStyle]);
 
     const sosAreaGeoJSON = useMemo(() => {
       const features: GeoJSON.Feature[] = [];
@@ -1121,21 +1052,27 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         type: 'FeatureCollection' as const,
         features: displayedMembers
           .filter((m) => {
-            if (m.isSOS || m.id !== activeSelectedId) return false;
+            if (m.isSOS) return false;
             const coord = smoothCoords[m.id] ?? [m.longitude, m.latitude];
             return isValidCoord(coord[0], coord[1]);
           })
-          .map((m) => ({
-            type: 'Feature' as const,
-            id: `ground-halo-${m.id}`,
-            properties: {
-              color: m.relationship === 'You' ? '#2563EB' : (m.color || '#10B981'),
-            },
-            geometry: {
-              type: 'Point' as const,
-              coordinates: smoothCoords[m.id] ?? [m.longitude, m.latitude],
-            },
-          })),
+          .map((m) => {
+            const isSelected = m.id === activeSelectedId;
+            return {
+              type: 'Feature' as const,
+              id: `ground-halo-${m.id}`,
+              properties: {
+                color: m.relationship === 'You' ? '#2563EB' : (m.color || '#10B981'),
+                radius: isSelected ? 22 : 15,
+                fillOpacity: isSelected ? 0.16 : 0.1,
+                strokeOpacity: isSelected ? 0.5 : 0.32,
+              },
+              geometry: {
+                type: 'Point' as const,
+                coordinates: smoothCoords[m.id] ?? [m.longitude, m.latitude],
+              },
+            };
+          }),
       };
     }, [displayedMembers, activeSelectedId, smoothCoords]);
 
@@ -1656,12 +1593,12 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               type="circle"
               source="member-ground-halos"
               paint={{
-                'circle-radius': 22,
+                'circle-radius': ['get', 'radius'],
                 'circle-color': ['get', 'color'],
-                'circle-opacity': 0.14,
+                'circle-opacity': ['get', 'fillOpacity'],
                 'circle-stroke-width': 1.5,
                 'circle-stroke-color': ['get', 'color'],
-                'circle-stroke-opacity': 0.45,
+                'circle-stroke-opacity': ['get', 'strokeOpacity'],
                 'circle-pitch-alignment': 'map',
               }}
             />
@@ -1729,7 +1666,6 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               id="family-homes-layer"
               type="symbol"
               source="family-homes-source"
-              beforeId="family-compass-layer"
               layout={{
                 'icon-image': ['get', 'homeIcon'],
                 'icon-anchor': 'bottom',
@@ -1774,7 +1710,6 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               id="saved-places-layer"
               type="symbol"
               source="saved-places-source"
-              beforeId="family-compass-layer"
               layout={{
                 'icon-image': ['get', 'placeIcon'],
                 'icon-anchor': 'bottom',
@@ -1792,7 +1727,6 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
               id="family-compass-layer"
               type="symbol"
               source="family-compass-source"
-              beforeId="family-pins-layer"
               layout={{
                 'icon-image': ['get', 'compassIcon'],
                 'icon-rotate': ['get', 'heading'],

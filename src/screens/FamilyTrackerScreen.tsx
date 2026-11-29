@@ -2349,6 +2349,10 @@ export default function FamilyTrackerScreen() {
                 const activityKey = m.memberUserId || m.id;
                 const recentActivity = memberActivityMap[activityKey] ?? null;
                 const liveStatus = getMemberLiveActivityStatus({
+                    userId: m.memberUserId || m.id,
+                    latitude: m.latitude,
+                    longitude: m.longitude,
+                    accuracyM: m.accuracy,
                     isSOS: m.isSOS,
                     isOnline: m.isOnline,
                     updatedAt: m.lastUpdated,
@@ -2368,6 +2372,7 @@ export default function FamilyTrackerScreen() {
                     badgeKind: liveStatus.badgeKind,
                     badgeColor: liveStatus.badgeColor,
                     statusIcon: liveStatus.ioniconName,
+                    statusArrivedAtMs: liveStatus.arrivedAtMs ?? null,
                 };
             }),
         [members3D, homeDwellMap, placeDwellMap, memberActivityMap, homeNowTick]
@@ -3610,7 +3615,13 @@ export default function FamilyTrackerScreen() {
                                             const atHomeSince = homeDwellMap[item.id] ?? null;
                                             const placeDwell = placeDwellMap[item.id] ?? null;
                                             const recentActivity = memberActivityMap[item.member_user_id || item.id] ?? null;
+                                            const cardLat = typeof item.lat === 'string' ? parseFloat(item.lat) : item.lat;
+                                            const cardLng = typeof item.lng === 'string' ? parseFloat(item.lng) : item.lng;
                                             const cardStatus = getMemberLiveActivityStatus({
+                                                userId: item.member_user_id || item.id,
+                                                latitude: typeof cardLat === 'number' && !isNaN(cardLat) ? cardLat : undefined,
+                                                longitude: typeof cardLng === 'number' && !isNaN(cardLng) ? cardLng : undefined,
+                                                accuracyM: item.accuracy,
                                                 isSOS: isMemberInSOS,
                                                 isOnline: isLocalOnline ? status.isActive : false,
                                                 updatedAt: item.updated_at,
