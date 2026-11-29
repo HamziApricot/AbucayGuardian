@@ -254,10 +254,10 @@ export default function FamilyTrackerScreen() {
         });
     }, [placeBannerAnim, placeBannerOpacity, placeBannerScale]);
 
-    const showMapPlacePopup = useCallback((snap: MemberActivitySnapshot) => {
-        if (!snap || snap.kind !== 'place' || !snap.placeLabel) return;
-        const dedupKey = `${snap.userId}:${snap.placeId || snap.placeLabel}:${snap.eventType}:${Math.floor(snap.timestampMs / 60_000)}`;
-        if (shownPopupKeysRef.current.has(dedupKey)) return;
+    const showMapPlacePopup = useCallback((snap: MemberActivitySnapshot): boolean => {
+        if (!snap || snap.kind !== 'place' || !snap.placeLabel) return false;
+        const dedupKey = `${snap.userId}:${snap.placeId || snap.placeLabel}:${snap.eventType}:${Math.floor(snap.timestampMs / (4 * 60_000))}`;
+        if (shownPopupKeysRef.current.has(dedupKey)) return false;
         shownPopupKeysRef.current.add(dedupKey);
 
         if (placeDismissTimerRef.current) {
@@ -298,6 +298,7 @@ export default function FamilyTrackerScreen() {
         placeDismissTimerRef.current = setTimeout(() => {
             dismissMapPlacePopup();
         }, 9000);
+        return true;
     }, [placeBannerAnim, placeBannerOpacity, placeBannerScale, dismissMapPlacePopup]);
     const [showAddPlaceModal, setShowAddPlaceModal] = useState(false);
     const [mapPickDraft, setMapPickDraft] = useState<{ category: PlaceCategory; label: string; radiusMeters: number } | null>(null);
@@ -2286,7 +2287,51 @@ export default function FamilyTrackerScreen() {
             .then(setHomeDwellMap)
             .catch(() => {});
         syncAllPlaceDwellMap(subjects, familyHomes, savedPlaces, user.id, { homesReady: homesLoaded })
-            .then((res) => setPlaceDwellMap(res.dwellMap))
+            .then((res) => {
+                setPlaceDwellMap(res.dwellMap);
+                const leftEntries = Object.entries(res.recentLeftMap || {});
+                for (const [subjectKey, leftInfo] of leftEntries) {
+                    if (subjectKey === user.id) continue;
+                    const member = sortedFamilyMembers.find((m) => m.id === subjectKey);
+                    const targetUserId = member?.member_user_id;
+                    if (!targetUserId || targetUserId === user.id) continue;
+
+                    const memberName = (member?.name || 'Family Member').trim();
+                    const firstName = memberName.split(/\s+/)[0] || memberName;
+                    const lat = typeof member?.lat === 'string' ? parseFloat(member.lat) : member?.lat;
+                    const lng = typeof member?.lng === 'string' ? parseFloat(member.lng) : member?.lng;
+
+                    const snap: MemberActivitySnapshot = {
+                        userId: targetUserId,
+                        memberName,
+                        kind: 'place',
+                        eventType: 'left',
+                        placeId: leftInfo.category === 'home' ? `home:${targetUserId}` : undefined,
+                        placeLabel: leftInfo.label,
+                        placeCategory: leftInfo.category,
+                        timestampMs: leftInfo.leftAtMs,
+                        lat: typeof lat === 'number' && Number.isFinite(lat) ? lat : undefined,
+                        lng: typeof lng === 'number' && Number.isFinite(lng) ? lng : undefined,
+                    };
+
+                    setMemberActivityMap((prev) => ({ ...prev, [targetUserId]: snap }));
+                    const newlyShown = showMapPlacePopup(snap);
+                    if (newlyShown) {
+                        scheduleLocalFamilyActivityNotification({
+                            title: `🚶 ${firstName} left ${leftInfo.label}`,
+                            body: `${memberName} just left ${leftInfo.label}. Tap to view on map.`,
+                            data: {
+                                userId: targetUserId,
+                                kind: 'place',
+                                eventType: 'left',
+                                placeLabel: leftInfo.label,
+                                lat: snap.lat,
+                                lng: snap.lng,
+                            },
+                        }).catch(() => {});
+                    }
+                }
+            })
             .catch(() => {});
     }, [user?.id, myLocation, userAccuracy, sortedFamilyMembers, familyHomes, homesLoaded, savedPlaces]);
 

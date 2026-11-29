@@ -444,7 +444,7 @@ export async function notifyPeerActivitiesOnReconnect(params: {
       return null;
     }
     const zones: TrackedZone[] = [];
-    const matchedHome = homes.find((h) => h.userId === uid) || homes[0];
+    const matchedHome = homes.find((h) => h.userId === uid);
     if (matchedHome) {
       zones.push({
         id: `home:${matchedHome.userId}`,
@@ -693,7 +693,7 @@ async function runOwnActivityEvaluation(params: {
     }
   } else {
     // Check departure from current active place (requires exceeding LEAVE hysteresis radius)
-    if (state.activePlaceId && distToActiveZone > activeLeaveRadius) {
+    if (state.activePlaceId && activeZoneObj && distToActiveZone > activeLeaveRadius) {
       const departedLabel = state.activePlaceLabel || activeZoneObj?.label || 'Home';
       const departedCategory: PlaceCategory = state.activePlaceCategory || activeZoneObj?.category || 'other';
       const departedId = state.activePlaceId;
@@ -929,7 +929,7 @@ export function syncAllPlaceDwellMap(
 
       // Candidate zones: member's Home + ALL shared Circle Places added by any member
       const memberZones: TrackedZone[] = [];
-      const matchedHome = homes.find((h) => h.userId === s.userId) || homes[0];
+      const matchedHome = homes.find((h) => (s.isSelf ? h.isSelf : h.userId === s.userId));
       if (matchedHome) {
         memberZones.push({
           id: `home:${matchedHome.userId}`,
