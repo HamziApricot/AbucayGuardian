@@ -41,6 +41,8 @@ import { useCovertVolume } from './src/hooks/useCovertVolume';
 import { syncNativeCovertSOSState } from './src/services/SilentSOSService';
 import { UpdatePromptModal } from './src/components/UpdatePromptModal';
 import { checkForAppUpdate, type AppUpdateInfo } from './src/services/AppUpdateService';
+import NetInfo from '@react-native-community/netinfo';
+import { flushPendingActivityQueue } from './src/services/ActivityTelemetryService';
 import { CrashCheckInModal } from './src/components/CrashCheckInModal';
 import {
     type CrashDetectionEvent,
@@ -575,15 +577,25 @@ function GlobalEmergencyWatcher({ children }: { children: React.ReactNode }) {
         };
 
         syncAppPresence();
+        flushPendingActivityQueue(user.id).catch(() => { });
         const presenceTimer = setInterval(() => syncAppPresence(), 10000);
         const unsubBattery = subscribeToBatteryHealth((info) => {
             syncAppPresence(info);
+        });
+        let wasOnline = true;
+        const unsubNet = NetInfo.addEventListener((state) => {
+            const online = Boolean(state.isConnected && state.isInternetReachable !== false);
+            if (!wasOnline && online) {
+                flushPendingActivityQueue(user.id).catch(() => { });
+            }
+            wasOnline = online;
         });
 
         return () => {
             unsubscribe();
             clearInterval(presenceTimer);
             if (unsubBattery) unsubBattery();
+            unsubNet();
         };
     }, [user?.id]);
 

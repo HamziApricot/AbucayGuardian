@@ -2,6 +2,22 @@
 
 All notable changes to **Abucay Guardian** are documented in this file.
 
+## [3.0.1] - 2026-11-29
+
+### Added
+- **Offline-to-Online Activity Notification Catch-Up (`ActivityTelemetryService.ts`, `EmergencyNotificationService.ts`, `BackgroundLocationTask.ts`, `App.tsx`, `FamilyTrackerScreen.tsx`)**:
+  - Queues arrival, departure, walking, and transportation push notifications recorded while offline (`@abucay_activity_offline_queue_v1`) and automatically delivers them with original timestamps once connectivity returns.
+  - Compares pre-offline cached member positions against freshly synced coordinates on reconnection (`notifyPeerActivitiesOnReconnect`) so missed family member arrivals, departures, walking, and transportation updates still trigger notifications and live map status pills when coming back online.
+- **Version Bump (`app.json`, `package.json`, `package-lock.json`, `android/app/build.gradle`, `AppUpdateService.ts`, `ProfileScreen.tsx`)**:
+  - Updated app version to `3.0.1` and Android `versionCode` to `7`.
+
+### Fixed
+- **Home & SOS Safe State Persistence Across Reinstalls (`HomeService.ts`, `AuthContext.tsx`, `PlaceService.ts`, `SilentSOSService.ts`, `FamilyTrackerScreen.tsx`, `schema.sql`)**:
+  - Recovered saved **Home** (`home_lat`, `home_lng`, `home_radius_meters`, `home_address`) and **Saved Places** from Supabase Auth `user_metadata` across app reinstalls.
+  - Added `UPDATE` RLS policy for `sos_events` in `schema.sql`, persisted `sos_resolved_at_ms` in cloud `user_metadata`, and added terminal `'resolved'` record resolution so confirmed **"Yes, I'm Safe & Okay"** checks never resurrect past SOS alerts after reinstalling.
+
+---
+
 ## [3.0.0] - 2026-11-29
 
 ### Added
@@ -38,6 +54,9 @@ All notable changes to **Abucay Guardian** are documented in this file.
   - Updated app version to `3.0.0` and Android `versionCode` to `6`.
 
 ### Fixed
+- **Home & SOS Safe State Persistence Across Reinstalls (`HomeService.ts`, `AuthContext.tsx`, `PlaceService.ts`, `SilentSOSService.ts`, `FamilyTrackerScreen.tsx`, `schema.sql`)**:
+  - Recovered saved **Home** (`home_lat`, `home_lng`, `home_radius_meters`, `home_address`) and **Saved Places** reliably from Supabase Auth `user_metadata` on fresh reinstalls even if optional columns were not yet added to `public.users`.
+  - Fixed `sos_events` resolution getting ignored by RLS (`UPDATE` policy missing on live `sos_events`): added the `UPDATE` policy to `schema.sql`, persisted `sos_resolved_at_ms` in cloud `user_metadata`, and inserted a fallback `'resolved'` row + latest-per-user filtering so clicking **"Yes, I'm Safe & Okay"** permanently clears past SOS alerts across reinstalls and family devices.
 - **Offline Family Members Disappearing After ~1 Minute (`FamilyTrackerScreen.tsx`, `HomeService.ts`)**:
   - Prevented failed/timed-out Supabase `family_members`, `tracker`, and `users` offline responses (`{ data: null, error }`) from wiping cached `@abucay_cached_family_members` and peer Home locations during periodic 15s polls; preserved last known GPS coordinates and telemetry indefinitely offline.
 - **Avatar Markers Hidden Behind School / Police / Place Pins (`FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`)**:

@@ -89,6 +89,7 @@ export async function getSavedUserHome(userId: string): Promise<UserHome | null>
     }
   } catch {}
 
+  let dbHome: UserHome | null = null;
   try {
     const { data: userData } = await supabase
       .from('users')
@@ -97,19 +98,69 @@ export async function getSavedUserHome(userId: string): Promise<UserHome | null>
       .single();
 
     if (userData && isValidLatLng(userData.home_lat, userData.home_lng)) {
-      const home: UserHome = {
+      dbHome = {
         userId,
         ownerName: userData.name || 'Me',
         latitude: Number(userData.home_lat),
         longitude: Number(userData.home_lng),
         address: userData.home_address || 'Home Location',
         label: userData.home_label || 'My Home',
+        radiusMeters: AT_HOME_RADIUS_METERS,
         updatedAt: userData.home_updated_at || new Date().toISOString(),
       };
-      await AsyncStorage.setItem(`${STORAGE_MY_HOME_PREFIX}${userId}`, JSON.stringify(home)).catch(() => {});
-      return home;
     }
   } catch {}
+
+  // Recover from Supabase Auth user_metadata across reinstalls (even if public.users lacked home columns)
+  let metaHome: UserHome | null = null;
+  try {
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    let authUser = sessionData?.session?.user ?? null;
+    if (!authUser || !isValidLatLng(authUser?.user_metadata?.home_lat, authUser?.user_metadata?.home_lng)) {
+      const { data: userRes } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+      if (userRes?.user) authUser = userRes.user;
+    }
+    const m = authUser?.user_metadata;
+    if (authUser?.id === userId && m && isValidLatLng(Number(m.home_lat), Number(m.home_lng))) {
+      metaHome = {
+        userId,
+        ownerName: m.name || m.full_name || dbHome?.ownerName || 'Me',
+        latitude: Number(m.home_lat),
+        longitude: Number(m.home_lng),
+        address: m.home_address || 'Home Location',
+        label: m.home_label || 'My Home',
+        radiusMeters: normalizeZoneRadius(m.home_radius_meters, AT_HOME_RADIUS_METERS),
+        updatedAt: m.home_updated_at || new Date().toISOString(),
+      };
+    }
+  } catch {}
+
+  let chosen: UserHome | null = null;
+  if (dbHome && metaHome) {
+    const dbTs = Date.parse(dbHome.updatedAt) || 0;
+    const metaTs = Date.parse(metaHome.updatedAt) || 0;
+    chosen = metaTs >= dbTs ? metaHome : { ...dbHome, radiusMeters: metaHome.radiusMeters ?? dbHome.radiusMeters };
+  } else {
+    chosen = metaHome || dbHome;
+  }
+
+  if (chosen) {
+    await AsyncStorage.setItem(`${STORAGE_MY_HOME_PREFIX}${userId}`, JSON.stringify(chosen)).catch(() => {});
+    if (metaHome && !dbHome) {
+      supabase
+        .from('users')
+        .update({
+          home_lat: chosen.latitude,
+          home_lng: chosen.longitude,
+          home_address: chosen.address,
+          home_label: chosen.label,
+          home_updated_at: chosen.updatedAt,
+        })
+        .eq('id', userId)
+        .then(() => {}, () => {});
+    }
+    return chosen;
+  }
 
   return null;
 }
@@ -311,9 +362,9 @@ export async function saveUserHome(params: {
   await AsyncStorage.setItem(`${STORAGE_MY_HOME_PREFIX}${params.userId}`, JSON.stringify(home)).catch(() => {});
   await markHomePromptSeen(params.userId);
 
-  // Sync to Supabase auth metadata (always available per user)
-  supabase.auth
-    .updateUser({
+  // Sync & await Supabase auth metadata (survives reinstalls even without custom DB columns)
+  try {
+    await supabase.auth.updateUser({
       data: {
         home_lat: home.latitude,
         home_lng: home.longitude,
@@ -322,8 +373,10 @@ export async function saveUserHome(params: {
         home_radius_meters: home.radiusMeters,
         home_updated_at: home.updatedAt,
       },
-    })
-    .catch(() => {});
+    });
+  } catch (err) {
+    console.warn('[HomeService] auth user_metadata home sync note:', err);
+  }
 
   // Sync to public.users table so all family members fetch it reliably
   try {

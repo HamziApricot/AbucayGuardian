@@ -1204,18 +1204,46 @@ export async function sendEmergencyPushNotification(
   }
 }
 
+export async function scheduleLocalFamilyActivityNotification(params: {
+  title: string;
+  body: string;
+  data?: Record<string, any>;
+}): Promise<void> {
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: params.title,
+        body: params.body,
+        sound: 'default',
+        priority: Notifications.AndroidNotificationPriority.HIGH,
+        data: {
+          type: 'family_activity',
+          ...(params.data || {}),
+        },
+      },
+      trigger:
+        Platform.OS === 'android'
+          ? ({ channelId: FAMILY_ACTIVITY_CHANNEL_ID } as any)
+          : null,
+    });
+  } catch (err) {
+    console.warn('[NotificationService] Local family activity notif error:', err);
+  }
+}
+
 /**
  * Sends a clean, non-alarm push notification to family members when someone arrives/leaves
  * Home/School/Work or starts Walking / Transportation.
+ * Returns true if delivered (or no target tokens exist), false if network/API failed so callers can queue for retry.
  */
 export async function sendFamilyActivityPushNotification(params: {
   targetUserIds: string[];
   title: string;
   body: string;
   data?: Record<string, any>;
-}): Promise<void> {
+}): Promise<boolean> {
   const { targetUserIds, title, body, data } = params;
-  if (!targetUserIds || targetUserIds.length === 0) return;
+  if (!targetUserIds || targetUserIds.length === 0) return true;
 
   try {
     const { data: usersWithTokens, error } = await supabase
@@ -1223,13 +1251,13 @@ export async function sendFamilyActivityPushNotification(params: {
       .select('id, push_token')
       .in('id', targetUserIds);
 
-    if (error || !usersWithTokens) return;
+    if (error || !usersWithTokens) return false;
 
     const tokens = usersWithTokens
       .map((u: any) => u.push_token)
       .filter((t: any) => typeof t === 'string' && t.startsWith('ExponentPushToken'));
 
-    if (tokens.length === 0) return;
+    if (tokens.length === 0) return true;
 
     const messages = tokens.map((toToken: string) => ({
       to: toToken,
@@ -1245,7 +1273,7 @@ export async function sendFamilyActivityPushNotification(params: {
       },
     }));
 
-    await fetch('https://exp.host/--/api/v2/push/send', {
+    const res = await fetch('https://exp.host/--/api/v2/push/send', {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -1254,8 +1282,10 @@ export async function sendFamilyActivityPushNotification(params: {
       },
       body: JSON.stringify(messages),
     });
+    return res.ok;
   } catch (err) {
     console.warn('[NotificationService] Family activity push error:', err);
+    return false;
   }
 }
 

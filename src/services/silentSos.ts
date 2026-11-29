@@ -5,6 +5,7 @@ export {
   recordOwnActiveSOS,
   getOwnActiveSOSStatus,
   getLastOwnSOSResolvedAt,
+  extractLatestActiveSOSEvents,
   getCovertSettings,
   saveCovertSettings,
   getActiveSilentSOSStatus,

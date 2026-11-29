@@ -5,7 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../lib/supabase';
 import { getDeviceBatteryLevel, getDevicePowerState } from './batteryService';
 import { reportLocationToCrashDetector } from './CrashDetectionService';
-import { evaluateOwnActivityAndNotify } from './ActivityTelemetryService';
+import { evaluateOwnActivityAndNotify, flushPendingActivityQueue } from './ActivityTelemetryService';
 
 export const BACKGROUND_LOCATION_TASK = 'ABUCAY_BACKGROUND_LOCATION_TASK';
 const USER_ID_KEY = 'ABUCAY_BACKGROUND_USER_ID';
@@ -58,7 +58,9 @@ try {
                 lng: longitude,
                 speedMs: speed,
                 accuracyM: accuracy,
-              }).catch(() => {});
+              })
+                .then(() => flushPendingActivityQueue(userId))
+                .catch(() => {});
               const powerInfo = await getDevicePowerState().catch(() => null);
               const battery = powerInfo?.level ?? (await getDeviceBatteryLevel().catch(() => null));
               const isCharging = powerInfo?.isCharging ?? false;

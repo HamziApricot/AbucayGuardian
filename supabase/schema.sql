@@ -28,6 +28,7 @@ alter table public.users add column if not exists home_lat double precision;
 alter table public.users add column if not exists home_lng double precision;
 alter table public.users add column if not exists home_address text;
 alter table public.users add column if not exists home_label text;
+alter table public.users add column if not exists home_radius_meters integer;
 alter table public.users add column if not exists home_updated_at timestamptz;
 alter table public.users enable row level security;
 drop policy if exists "Users can view own profile" on public.users;
@@ -112,6 +113,8 @@ create table if not exists public.sos_events (
 alter table public.sos_events enable row level security;
 drop policy if exists "Users can insert own SOS events" on public.sos_events;
 create policy "Users can insert own SOS events" on public.sos_events for insert with check (auth.uid() = user_id);
+drop policy if exists "Users can update own SOS events" on public.sos_events;
+create policy "Users can update own SOS events" on public.sos_events for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
 drop policy if exists "Users can view own SOS events" on public.sos_events;
 create policy "Users can view own SOS events" on public.sos_events for select using (auth.uid() = user_id);
 drop policy if exists "Family can view SOS events" on public.sos_events;

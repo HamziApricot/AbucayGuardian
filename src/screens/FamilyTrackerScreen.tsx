@@ -62,6 +62,7 @@ import {
     recordOwnActiveSOS,
     resolveOwnActiveSOS,
     getLastOwnSOSResolvedAt,
+    extractLatestActiveSOSEvents,
     type ActiveSilentSOSStatus,
 } from '../services/SilentSOSService';
 import {
@@ -86,6 +87,8 @@ import {
 } from '../services/PlaceService';
 import {
     evaluateOwnActivityAndNotify,
+    flushPendingActivityQueue,
+    notifyPeerActivitiesOnReconnect,
     syncAllPlaceDwellMap,
     getMemberLiveActivityStatus,
     getMemberActivityMap,
@@ -646,7 +649,8 @@ export default function FamilyTrackerScreen() {
                     message: '📶 Connection restored. Syncing live locations...',
                     type: 'success',
                 });
-                fetchFamilyLocations();
+                flushPendingActivityQueue(user?.id).catch(() => {});
+                fetchFamilyLocations({ notifyCatchup: true });
                 flushQueuedLocations();
             }
 
@@ -1440,7 +1444,7 @@ export default function FamilyTrackerScreen() {
         });
     };
 
-    const fetchFamilyLocations = async () => {
+    const fetchFamilyLocations = async (options?: { notifyCatchup?: boolean }) => {
         if (!user) return;
 
         // Read cached members first so network errors or offline timeouts NEVER wipe members/locations
@@ -1624,37 +1628,27 @@ export default function FamilyTrackerScreen() {
                 };
             });
 
-            // 7. Query active emergency SOS events from sos_events table
+            // 7. Query recent emergency SOS events from sos_events table (latest state per user within 12h)
             try {
                 const lastOwnResolvedAt = await getLastOwnSOSResolvedAt();
-                const { data: activeSosEvents } = await supabase
+                const cutoffIso = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
+                const { data: recentSosEvents } = await supabase
                     .from('sos_events')
                     .select('*')
-                    .eq('status', 'active')
+                    .gte('triggered_at', cutoffIso)
                     .order('triggered_at', { ascending: false })
-                    .limit(5);
+                    .limit(30);
+
+                const activeSosEvents = extractLatestActiveSOSEvents(
+                    recentSosEvents || [],
+                    user.id,
+                    lastOwnResolvedAt
+                );
 
                 const freshAlerts: ActiveSOSDanger[] = [];
-                if (activeSosEvents && activeSosEvents.length > 0) {
+                if (activeSosEvents.length > 0) {
                     activeSosEvents.forEach((evt: any) => {
-                        // Ignore active SOS events older than 12 hours (e.g. stale testing events)
-                        const triggeredMs = evt.triggered_at ? new Date(evt.triggered_at).getTime() : 0;
-                        if (evt.triggered_at) {
-                            const ageHours = (Date.now() - triggeredMs) / (1000 * 60 * 60);
-                            if (ageHours > 12) return;
-                        }
-
                         const isSelf = evt.user_id === user.id;
-                        // Never resurrect own SOS if the member already confirmed safe locally
-                        if (isSelf && lastOwnResolvedAt > 0 && triggeredMs <= lastOwnResolvedAt) {
-                            supabase
-                                .from('sos_events')
-                                .update({ status: 'resolved' })
-                                .eq('id', evt.id)
-                                .then(() => {}, () => {});
-                            return;
-                        }
-
                         const matchedMember = merged.find(
                             (m: any) => (m.member_user_id && m.member_user_id === evt.user_id) || m.id === evt.user_id
                         );
@@ -1701,6 +1695,16 @@ export default function FamilyTrackerScreen() {
             setLastFetchTimestamp(nowIso);
             saveLastFetchTimestamp(nowIso);
             AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(merged)).catch(() => {});
+
+            if (options?.notifyCatchup && cachedMembers.length > 0) {
+                notifyPeerActivitiesOnReconnect({
+                    currentUserId: user.id,
+                    previousMembers: cachedMembers,
+                    freshMembers: merged,
+                    homes: familyHomes,
+                    ownPlaces: savedPlaces,
+                }).catch(() => {});
+            }
         } catch (err) {
             console.warn('[FamilyTracker] fetchFamilyLocations caught error (offline fallback):', err);
             // Restore from disk cache if network fails or offline
@@ -3156,7 +3160,7 @@ export default function FamilyTrackerScreen() {
                             </Text>
                         </View>
 
-                        <TouchableOpacity style={[styles.shareBtn, { backgroundColor: isLocalOnline ? Colors.secondary : '#475569' }]} onPress={fetchFamilyLocations}>
+                        <TouchableOpacity style={[styles.shareBtn, { backgroundColor: isLocalOnline ? Colors.secondary : '#475569' }]} onPress={() => fetchFamilyLocations()}>
                             <Ionicons name="refresh" size={18} color={Colors.white} />
                             <Text style={styles.shareBtnText}>
                                 {isLocalOnline ? 'Refresh Family Locations' : 'Reload Cached Data (Offline)'}

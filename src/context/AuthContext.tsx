@@ -41,6 +41,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
             if (data) {
                 let profile = data as UserProfile;
+                try {
+                    const { data: authRes } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+                    const meta = authRes?.user?.user_metadata;
+                    if (
+                        meta &&
+                        typeof meta.home_lat === 'number' &&
+                        typeof meta.home_lng === 'number' &&
+                        (profile.home_lat == null || profile.home_lng == null)
+                    ) {
+                        profile = {
+                            ...profile,
+                            home_lat: meta.home_lat,
+                            home_lng: meta.home_lng,
+                            home_address: meta.home_address ?? profile.home_address,
+                            home_label: meta.home_label ?? profile.home_label,
+                            home_updated_at: meta.home_updated_at ?? profile.home_updated_at,
+                        };
+                    }
+                } catch {}
                 if (!profile.pairing_code) {
                     const newCode = generatePairingCode();
                     try {

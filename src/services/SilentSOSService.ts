@@ -251,13 +251,69 @@ export async function getActiveSilentSOSStatus(): Promise<ActiveSilentSOSStatus 
 }
 
 export async function getLastOwnSOSResolvedAt(): Promise<number> {
+  let localTs = 0;
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY_LAST_RESOLVED_AT);
     const parsed = raw ? Number(raw) : 0;
-    return Number.isFinite(parsed) ? parsed : 0;
-  } catch {
-    return 0;
+    if (Number.isFinite(parsed)) localTs = parsed;
+  } catch {}
+
+  let metaTs = 0;
+  try {
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    let authUser = sessionData?.session?.user ?? null;
+    if (!authUser) {
+      const { data: userRes } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+      authUser = userRes?.user ?? null;
+    }
+    const rawMeta = authUser?.user_metadata?.sos_resolved_at_ms;
+    const parsedMeta = rawMeta ? Number(rawMeta) : 0;
+    if (Number.isFinite(parsedMeta) && parsedMeta > 0) {
+      metaTs = parsedMeta;
+    }
+  } catch {}
+
+  const best = Math.max(localTs, metaTs);
+  if (metaTs > localTs && best > 0) {
+    AsyncStorage.setItem(STORAGE_KEY_LAST_RESOLVED_AT, String(best)).catch(() => {});
   }
+  return best;
+}
+
+/**
+ * Evaluates recent sos_events rows per user and returns ONLY users whose newest
+ * non-expired event is still `'active'` (and newer than `lastOwnResolvedAt` for self).
+ */
+export function extractLatestActiveSOSEvents(
+  rows: any[],
+  currentUserId?: string | null,
+  lastOwnResolvedAt: number = 0
+): any[] {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const now = Date.now();
+  const latestByUser = new Map<string, { evt: any; triggeredMs: number }>();
+
+  for (const evt of rows) {
+    if (!evt?.user_id || !evt?.triggered_at) continue;
+    const triggeredMs = new Date(evt.triggered_at).getTime();
+    if (!Number.isFinite(triggeredMs)) continue;
+    if (now - triggeredMs > ACTIVE_SOS_MAX_AGE_MS) continue;
+
+    const existing = latestByUser.get(evt.user_id);
+    if (!existing || triggeredMs > existing.triggeredMs) {
+      latestByUser.set(evt.user_id, { evt, triggeredMs });
+    }
+  }
+
+  const activeRows: any[] = [];
+  for (const [uid, { evt, triggeredMs }] of latestByUser.entries()) {
+    if (evt.status !== 'active') continue;
+    if (currentUserId && uid === currentUserId && lastOwnResolvedAt > 0 && triggeredMs <= lastOwnResolvedAt) {
+      continue;
+    }
+    activeRows.push(evt);
+  }
+  return activeRows;
 }
 
 /**
@@ -321,29 +377,24 @@ export async function getOwnActiveSOSStatus(
     );
   } catch {}
 
+  const cutoffIso = new Date(now - ACTIVE_SOS_MAX_AGE_MS).toISOString();
   const dbRes = await withTimeout(
     Promise.resolve(
       supabase
         .from('sos_events')
         .select('id, user_id, lat, lng, triggered_at, status')
         .eq('user_id', resolvedUserId)
-        .eq('status', 'active')
+        .gte('triggered_at', cutoffIso)
         .order('triggered_at', { ascending: false })
-        .limit(3)
+        .limit(15)
     ),
     2500,
     { data: null, error: { message: 'timeout' } } as any
   );
 
   if (!dbRes?.error && Array.isArray(dbRes?.data)) {
-    const validServerRow = dbRes.data.find((evt: any) => {
-      const triggeredMs = evt?.triggered_at ? new Date(evt.triggered_at).getTime() : 0;
-      return (
-        Number.isFinite(triggeredMs) &&
-        now - triggeredMs <= ACTIVE_SOS_MAX_AGE_MS &&
-        triggeredMs > lastResolvedAt
-      );
-    });
+    const activeOwnRows = extractLatestActiveSOSEvents(dbRes.data, resolvedUserId, lastResolvedAt);
+    const validServerRow = activeOwnRows[0];
 
     if (validServerRow) {
       const synced: ActiveSilentSOSStatus = {
@@ -830,14 +881,18 @@ export async function resolveOwnActiveSOS(options?: {
     const resolvedIdentity = await resolveSenderIdentity(user, cachedProfile);
     const senderName = pickRealName(options?.senderName, resolvedIdentity.senderName) || resolvedIdentity.senderName;
 
-    // 1. Mark active database records resolved & refresh tracker timestamp
+    // 1. Mark active database records resolved, persist cloud resolved timestamp, & guarantee resolved marker row if UPDATE RLS blocked
     const hasCoords = typeof options?.lat === 'number' && typeof options?.lng === 'number';
-    await Promise.allSettled([
+    const [updateRes] = await Promise.allSettled([
       supabase
         .from('sos_events')
         .update({ status: 'resolved' })
         .eq('user_id', user.id)
-        .eq('status', 'active'),
+        .eq('status', 'active')
+        .select('id'),
+      supabase.auth.updateUser({
+        data: { sos_resolved_at_ms: nowMs },
+      }),
       supabase.from('tracker').upsert(
         {
           user_id: user.id,
@@ -848,6 +903,28 @@ export async function resolveOwnActiveSOS(options?: {
       ),
       supabase.from('users').update({ updated_at: nowIso }).eq('id', user.id),
     ]);
+
+    const updatedCount =
+      updateRes.status === 'fulfilled' &&
+      !updateRes.value?.error &&
+      Array.isArray(updateRes.value?.data)
+        ? updateRes.value.data.length
+        : 0;
+
+    if (updatedCount === 0) {
+      // Fallback for deployments where sos_events lacks an UPDATE RLS policy:
+      // Insert a terminal 'resolved' row (INSERT is allowed) so reinstalls & family devices see SOS ended at nowIso
+      await supabase
+        .from('sos_events')
+        .insert({
+          user_id: user.id,
+          lat: hasCoords ? options!.lat : null,
+          lng: hasCoords ? options!.lng : null,
+          triggered_at: nowIso,
+          status: 'resolved',
+        })
+        .then(() => {}, () => {});
+    }
 
     // 2. Broadcast resolution to family devices
     await supabase

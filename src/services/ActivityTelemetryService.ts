@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from '@react-native-community/netinfo';
 import { DeviceEventEmitter } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { calculateDistanceMeters } from './RoutingService';
@@ -9,7 +10,10 @@ import {
   type PlaceCategory,
   type SavedPlace,
 } from './PlaceService';
-import { sendFamilyActivityPushNotification } from './EmergencyNotificationService';
+import {
+  sendFamilyActivityPushNotification,
+  scheduleLocalFamilyActivityNotification,
+} from './EmergencyNotificationService';
 import { getPairedFamilyUserIds } from './SilentSOSService';
 import { formatFromAgo } from '../utils/tracking';
 
@@ -19,6 +23,9 @@ export const OWN_ACTIVITY_UPDATED_EVENT = 'onOwnActivityUpdated';
 const STORAGE_OWN_ACTIVITY_STATE = '@abucay_own_activity_state_v1';
 const STORAGE_MEMBER_ACTIVITY_MAP = '@abucay_member_activity_map_v1';
 const STORAGE_PLACE_DWELL_MAP = '@abucay_place_dwell_map_v1';
+const STORAGE_ACTIVITY_QUEUE_KEY = '@abucay_activity_offline_queue_v1';
+const MAX_QUEUED_ACTIVITIES = 25;
+const QUEUED_ACTIVITY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const PLACE_ARRIVE_RADIUS_M = 85;
 const PLACE_LEAVE_RADIUS_M = 135;
@@ -111,7 +118,18 @@ interface TrackedZone {
   color: string;
 }
 
+interface QueuedActivityItem {
+  id: string;
+  userId: string;
+  senderName: string;
+  snapshot: MemberActivitySnapshot;
+  pushTitle: string;
+  pushBody: string;
+  queuedAtMs: number;
+}
+
 let evalQueue: Promise<void> = Promise.resolve();
+let isFlushingActivityQueue = false;
 
 function getCategoryStyle(category: PlaceCategory): {
   badgeKind: MemberBadgeKind;
@@ -200,26 +218,28 @@ async function resolveOwnDisplayName(userId: string, provided?: string | null): 
   return 'Family Member';
 }
 
-async function dispatchMemberActivityEvent(params: {
+async function enqueueOfflineActivity(item: QueuedActivityItem): Promise<void> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_ACTIVITY_QUEUE_KEY);
+    const list: QueuedActivityItem[] = raw ? JSON.parse(raw) : [];
+    const safeList = Array.isArray(list) ? list : [];
+    const next = [...safeList, item].slice(-MAX_QUEUED_ACTIVITIES);
+    await AsyncStorage.setItem(STORAGE_ACTIVITY_QUEUE_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+async function sendActivityOverNetwork(item: {
   userId: string;
   senderName: string;
   snapshot: MemberActivitySnapshot;
   pushTitle: string;
   pushBody: string;
-}): Promise<void> {
-  const { userId, senderName, snapshot, pushTitle, pushBody } = params;
+}): Promise<boolean> {
+  const { userId, senderName, snapshot, pushTitle, pushBody } = item;
 
+  let broadcastOk = false;
   try {
-    const existingMap = await getMemberActivityMap();
-    existingMap[userId] = snapshot;
-    await AsyncStorage.setItem(STORAGE_MEMBER_ACTIVITY_MAP, JSON.stringify(existingMap)).catch(() => {});
-    DeviceEventEmitter.emit(OWN_ACTIVITY_UPDATED_EVENT, snapshot);
-  } catch {}
-
-  // Broadcast live over Realtime so open Tracker apps update immediately
-  supabase
-    .channel('family-broadcast')
-    .send({
+    const res = await supabase.channel('family-broadcast').send({
       type: 'broadcast',
       event: 'member_activity',
       payload: {
@@ -238,14 +258,19 @@ async function dispatchMemberActivityEvent(params: {
         body: pushBody,
         timestamp: new Date(snapshot.timestampMs).toISOString(),
       },
-    })
-    .catch(() => {});
+    });
+    broadcastOk = res === 'ok';
+  } catch {
+    broadcastOk = false;
+  }
 
-  // Send real APNs/FCM push notification for background/locked screens
+  let pushOk = false;
   try {
     const targetIds = await getPairedFamilyUserIds(userId);
-    if (targetIds.length > 0) {
-      await sendFamilyActivityPushNotification({
+    if (targetIds.length === 0) {
+      pushOk = true;
+    } else {
+      pushOk = await sendFamilyActivityPushNotification({
         targetUserIds: targetIds,
         title: pushTitle,
         body: pushBody,
@@ -263,7 +288,283 @@ async function dispatchMemberActivityEvent(params: {
         },
       });
     }
+  } catch {
+    pushOk = false;
+  }
+
+  return pushOk && broadcastOk;
+}
+
+async function dispatchMemberActivityEvent(params: {
+  userId: string;
+  senderName: string;
+  snapshot: MemberActivitySnapshot;
+  pushTitle: string;
+  pushBody: string;
+}): Promise<void> {
+  const { userId, senderName, snapshot, pushTitle, pushBody } = params;
+
+  try {
+    const existingMap = await getMemberActivityMap();
+    existingMap[userId] = snapshot;
+    await AsyncStorage.setItem(STORAGE_MEMBER_ACTIVITY_MAP, JSON.stringify(existingMap)).catch(() => {});
+    DeviceEventEmitter.emit(OWN_ACTIVITY_UPDATED_EVENT, snapshot);
   } catch {}
+
+  const net = await NetInfo.fetch().catch(() => null);
+  const online = net ? Boolean(net.isConnected && net.isInternetReachable !== false) : true;
+  if (!online) {
+    await enqueueOfflineActivity({
+      id: `${userId}-${snapshot.timestampMs}-${Math.random().toString(36).slice(2, 7)}`,
+      userId,
+      senderName,
+      snapshot,
+      pushTitle,
+      pushBody,
+      queuedAtMs: Date.now(),
+    });
+    return;
+  }
+
+  const delivered = await sendActivityOverNetwork({
+    userId,
+    senderName,
+    snapshot,
+    pushTitle,
+    pushBody,
+  });
+
+  if (!delivered) {
+    await enqueueOfflineActivity({
+      id: `${userId}-${snapshot.timestampMs}-${Math.random().toString(36).slice(2, 7)}`,
+      userId,
+      senderName,
+      snapshot,
+      pushTitle,
+      pushBody,
+      queuedAtMs: Date.now(),
+    });
+  }
+}
+
+/**
+ * Flushes any queued arrival/departure/movement push notifications recorded while offline
+ * once the device restores an active internet connection.
+ */
+export async function flushPendingActivityQueue(userIdFilter?: string | null): Promise<number> {
+  if (isFlushingActivityQueue) return 0;
+  isFlushingActivityQueue = true;
+
+  try {
+    const net = await NetInfo.fetch().catch(() => null);
+    const online = net ? Boolean(net.isConnected && net.isInternetReachable !== false) : false;
+    if (!online) return 0;
+
+    const raw = await AsyncStorage.getItem(STORAGE_ACTIVITY_QUEUE_KEY);
+    if (!raw) return 0;
+    const queue: QueuedActivityItem[] = JSON.parse(raw);
+    if (!Array.isArray(queue) || queue.length === 0) return 0;
+
+    const now = Date.now();
+    const stillPending: QueuedActivityItem[] = [];
+    let sentCount = 0;
+
+    for (const item of queue) {
+      if (!item || now - (item.queuedAtMs || 0) > QUEUED_ACTIVITY_MAX_AGE_MS) continue;
+      if (userIdFilter && item.userId !== userIdFilter) {
+        stillPending.push(item);
+        continue;
+      }
+
+      const delayedMs = now - (item.snapshot?.timestampMs || item.queuedAtMs || now);
+      const timeNote =
+        delayedMs > 60_000
+          ? ` (Recorded at ${new Date(item.snapshot?.timestampMs || item.queuedAtMs).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })})`
+          : '';
+
+      const ok = await sendActivityOverNetwork({
+        userId: item.userId,
+        senderName: item.senderName,
+        snapshot: item.snapshot,
+        pushTitle: item.pushTitle,
+        pushBody: `${item.pushBody}${timeNote}`,
+      });
+
+      if (ok) {
+        sentCount += 1;
+      } else {
+        stillPending.push(item);
+      }
+    }
+
+    if (stillPending.length === 0) {
+      await AsyncStorage.removeItem(STORAGE_ACTIVITY_QUEUE_KEY).catch(() => {});
+    } else {
+      await AsyncStorage.setItem(STORAGE_ACTIVITY_QUEUE_KEY, JSON.stringify(stillPending)).catch(() => {});
+    }
+    return sentCount;
+  } catch {
+    return 0;
+  } finally {
+    isFlushingActivityQueue = false;
+  }
+}
+
+/**
+ * When THIS user reconnects after being offline, compares cached family locations against
+ * freshly synced family locations and notifies locally if any member arrived/left a place
+ * or is now walking / in transportation.
+ */
+export async function notifyPeerActivitiesOnReconnect(params: {
+  currentUserId: string;
+  previousMembers: any[];
+  freshMembers: any[];
+  homes: FamilyHomeMarker[];
+  ownPlaces: SavedPlace[];
+}): Promise<void> {
+  const { currentUserId, previousMembers, freshMembers, homes, ownPlaces } = params;
+  if (!currentUserId || !Array.isArray(freshMembers) || freshMembers.length === 0) return;
+
+  const peerPlaces = await getCachedPeerSavedPlaces(currentUserId).catch(() => []);
+  const allPlaces = [...ownPlaces, ...peerPlaces];
+  const nowMs = Date.now();
+  const existingActMap = await getMemberActivityMap();
+  let mapUpdated = false;
+
+  const findMatchedZone = (uid: string, lat?: number, lng?: number): TrackedZone | null => {
+    if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return null;
+    }
+    const zones: TrackedZone[] = [];
+    const matchedHome = homes.find((h) => h.userId === uid) || homes[0];
+    if (matchedHome) {
+      zones.push({
+        id: `home:${matchedHome.userId}`,
+        label: matchedHome.isSelf ? 'Home' : matchedHome.label.replace(/^'s\s+/, ' '),
+        category: 'home',
+        latitude: matchedHome.latitude,
+        longitude: matchedHome.longitude,
+        radiusMeters: normalizeZoneRadius(matchedHome.radiusMeters, PLACE_ARRIVE_RADIUS_M),
+        color: '#4F46E5',
+      });
+    }
+    for (const p of allPlaces) {
+      zones.push({
+        id: p.id,
+        label: p.label,
+        category: p.category,
+        latitude: p.latitude,
+        longitude: p.longitude,
+        radiusMeters: normalizeZoneRadius(p.radiusMeters, PLACE_ARRIVE_RADIUS_M),
+        color: p.color,
+      });
+    }
+
+    let best: TrackedZone | null = null;
+    let bestDist = Infinity;
+    for (const z of zones) {
+      const d = calculateDistanceMeters(lat, lng, z.latitude, z.longitude);
+      if (d <= z.radiusMeters && d < bestDist) {
+        bestDist = d;
+        best = z;
+      }
+    }
+    return best;
+  };
+
+  for (const fresh of freshMembers) {
+    const uid = fresh?.member_user_id;
+    if (!uid || uid === currentUserId) continue;
+
+    const prev = previousMembers.find(
+      (p) => (p?.member_user_id && p.member_user_id === uid) || p?.id === fresh.id
+    );
+    const freshTs = fresh?.updated_at ? Date.parse(fresh.updated_at) : 0;
+    const prevTs = prev?.updated_at ? Date.parse(prev.updated_at) : 0;
+
+    // Only fire catch-up notifications for genuinely newer updates received while offline
+    if (prev && freshTs > 0 && prevTs > 0 && freshTs <= prevTs) continue;
+    if (freshTs > 0 && nowMs - freshTs > 2 * 60 * 60 * 1000) continue;
+
+    const name = (fresh.name || prev?.name || 'Family Member').trim();
+    const firstName = name.split(/\s+/)[0] || name;
+
+    const prevZone = findMatchedZone(uid, Number(prev?.lat), Number(prev?.lng));
+    const nextZone = findMatchedZone(uid, Number(fresh?.lat), Number(fresh?.lng));
+    const { mode: movementMode, speedKmh } = classifyMovementSpeed(fresh?.speed);
+
+    if (nextZone && (!prevZone || prevZone.id !== nextZone.id)) {
+      const catStyle = getCategoryStyle(nextZone.category);
+      const snap: MemberActivitySnapshot = {
+        userId: uid,
+        memberName: name,
+        kind: 'place',
+        eventType: 'arrived',
+        placeId: nextZone.id,
+        placeLabel: nextZone.label,
+        placeCategory: nextZone.category,
+        timestampMs: freshTs || nowMs,
+        lat: fresh.lat,
+        lng: fresh.lng,
+      };
+      existingActMap[uid] = snap;
+      mapUpdated = true;
+      DeviceEventEmitter.emit(OWN_ACTIVITY_UPDATED_EVENT, snap);
+      await scheduleLocalFamilyActivityNotification({
+        title: `${catStyle.emoji} ${firstName} arrived at ${nextZone.label}`,
+        body: `${name} arrived at ${nextZone.label} while you were offline.`,
+        data: { userId: uid, kind: 'place', eventType: 'arrived', placeLabel: nextZone.label },
+      });
+    } else if (prevZone && !nextZone) {
+      const snap: MemberActivitySnapshot = {
+        userId: uid,
+        memberName: name,
+        kind: 'place',
+        eventType: 'left',
+        placeId: prevZone.id,
+        placeLabel: prevZone.label,
+        placeCategory: prevZone.category,
+        timestampMs: freshTs || nowMs,
+        lat: fresh.lat,
+        lng: fresh.lng,
+      };
+      existingActMap[uid] = snap;
+      mapUpdated = true;
+      DeviceEventEmitter.emit(OWN_ACTIVITY_UPDATED_EVENT, snap);
+      await scheduleLocalFamilyActivityNotification({
+        title: `🚶 ${firstName} left ${prevZone.label}`,
+        body: `${name} left ${prevZone.label}${movementMode !== 'stationary' ? ` (${movementMode === 'transport' ? `Transport • ${speedKmh} km/h` : `Walking • ${speedKmh} km/h`})` : ''}.`,
+        data: { userId: uid, kind: 'place', eventType: 'left', placeLabel: prevZone.label },
+      });
+    } else if (movementMode === 'walking' || movementMode === 'transport') {
+      const isTransport = movementMode === 'transport';
+      const snap: MemberActivitySnapshot = {
+        userId: uid,
+        memberName: name,
+        kind: 'movement',
+        movementMode,
+        speedKmh,
+        timestampMs: freshTs || nowMs,
+        lat: fresh.lat,
+        lng: fresh.lng,
+      };
+      existingActMap[uid] = snap;
+      mapUpdated = true;
+      DeviceEventEmitter.emit(OWN_ACTIVITY_UPDATED_EVENT, snap);
+      await scheduleLocalFamilyActivityNotification({
+        title: isTransport ? `🚗 ${firstName} is in transportation` : `🚶 ${firstName} is walking`,
+        body: `${name} is moving at ${speedKmh} km/h.`,
+        data: { userId: uid, kind: 'movement', movementMode, speedKmh },
+      });
+    }
+  }
+
+  if (mapUpdated) {
+    await AsyncStorage.setItem(STORAGE_MEMBER_ACTIVITY_MAP, JSON.stringify(existingActMap)).catch(() => {});
+  }
 }
 
 /**

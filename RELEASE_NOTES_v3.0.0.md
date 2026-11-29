@@ -24,6 +24,7 @@
 ---
 
 ## 🐛 Bug Fixes
+- **Home & SOS Resolution Persist Across Reinstalls:** Fixed Home locations disappearing after reinstalling and prevented previously confirmed **"I'm Safe"** SOS popups from reappearing on reinstall by persisting both in Supabase Auth `user_metadata` and inserting terminal `'resolved'` SOS records cleanly alongside the database RLS `UPDATE` policy fix.
 - **Offline Members Persisted Indefinitely:** Fixed an issue where offline or timed-out Supabase queries (~60s socket timeout) cleared cached family members and coordinates; cached members and last known locations now remain visible offline.
 - **Avatar Markers Always On Top:** Anchored safety POIs (`school`, `police`, `hospital`, `fire_station`, `evacuation`), Homes, Saved Places, and Compass beams strictly below `family-pins-layer` so member avatars always render on top.
 - **MapLibre v11 & Crash Fixes:** Fixed `DownloadMapImageTask` `AsyncTask #2` `NullPointerException`, `GeoJSONSource` `hitbox` `ViewPadding` (`NoSuchKeyException`), Frame-0 `ViewAnnotation.refresh()` crashes, and concurrent bitmap write races.

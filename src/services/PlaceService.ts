@@ -203,11 +203,11 @@ export async function saveUserPlace(params: {
     JSON.stringify(updatedList)
   ).catch(() => {});
 
-  supabase.auth
-    .updateUser({
+  try {
+    await supabase.auth.updateUser({
       data: { saved_places: updatedList },
-    })
-    .catch(() => {});
+    });
+  } catch {}
 
   supabase
     .channel('family-broadcast')
@@ -262,11 +262,11 @@ export async function deleteUserPlace(userId: string, placeId: string): Promise<
     JSON.stringify(updatedList)
   ).catch(() => {});
 
-  supabase.auth
-    .updateUser({
+  try {
+    await supabase.auth.updateUser({
       data: { saved_places: updatedList },
-    })
-    .catch(() => {});
+    });
+  } catch {}
 
   supabase
     .channel('family-broadcast')
