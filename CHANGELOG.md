@@ -2,6 +2,39 @@
 
 All notable changes to **Abucay Guardian** are documented in this file.
 
+## [3.5.0] - 2026-11-29
+
+### Added
+- **Shared Circle Places & Real-Time Arrival/Departure Popups (`PlaceService.ts`, `ActivityTelemetryService.ts`, `FamilyTrackerScreen.tsx`, `schema.sql`)**:
+  - Added `getAllCirclePlaces` and `public.family_places` Supabase table so School, Work, Clinic/Hospital, Church/Hub, and Custom Places added by any member appear on all family members' maps and trigger arrival/departure tracking across the Circle.
+  - Added floating in-map Place Alert popup banners (`placeAlertBanner`) with category icon, **Locate** action, smooth slide/fade/scale enter & exit animations, and local/remote push notifications (including peer departure catch-up via `recentLeftMap`).
+- **Multi-Signal Movement Detection & Continuous 60fps Avatar Gliding (`ActivityTelemetryService.ts`, `smoothLocation.ts`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`)**:
+  - Added `resolveFusedMovement` fusing hardware Doppler speed, accuracy-compensated sliding-window GPS displacement (`14s` window), and a `30s` grace hold across brief traffic stops.
+  - Created `useAdaptiveMemberCoordinates` in `src/utils/smoothLocation.ts` for continuous cadence-matched avatar gliding and stationary jitter suppression without bitmap re-rasterization on every coordinate tick.
+- **Draggable 3-Mode Member Sheet (`FamilyTrackerScreen.tsx`, `FamilyActionSheet.tsx`)**:
+  - Replaced binary collapse with a pixel-driven `PanResponder` 3-mode sheet (`expanded` / `peek` / `collapsed`) that opens to a compact `"Ask 'Are You Safe?'"` peek height on member selection and expands smoothly on drag/tap.
+- **Arrival Clock Time & Extended Compass Range (`tracking.ts`, `MarkerBitmapModule.kt`, `MarkerVisuals.tsx`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`)**:
+  - Replaced `"Stationary • XX%"` in expanded Place/Home callouts with `"Since: <time>"` (`formatSinceClockTime`) showing the exact arrival clock time.
+  - Extended compass beam range (`184dp` canvas, `88dp` outer cone, `68dp` dart tip) so heading indicators remain clearly visible past the avatar marker.
+- **Expanded Family Relationship Options & Card Layout (`FamilyMembersScreen.tsx`)**:
+  - Added `Parent (Mom / Dad)`, `Spouse / Partner`, `Child (Son / Daughter)`, `Sibling (Brother / Sister)`, `Grandparent`, `Aunt / Uncle`, `Cousin`, `Relative`, `Guardian / Caregiver`, and `Household Member`, and moved card action buttons (`Locate`, `Call`, `Remove`) to a bottom row so full member names display without ellipsis.
+- **Version Bump (`app.json`, `package.json`, `package-lock.json`, `android/app/build.gradle`, `AppUpdateService.ts`, `ProfileScreen.tsx`)**:
+  - Updated app version to `3.5.0` and Android `versionCode` to `8`.
+
+### Fixed
+- **Dwell Timer Freeze & Restart Reset (`HomeService.ts`, `ActivityTelemetryService.ts`, `FamilyTrackerScreen.tsx`)**:
+  - Serialized `AsyncStorage` dwell writes (`dwellSyncQueue`, `placeDwellSyncQueue`), preserved dwell entries before `homesLoaded` completes, ignored coarse fixes (`> 55m`), required 2 consecutive outside readings, switched initial GPS fix to `Location.Accuracy.High`, stabilized the 10s `homeNowTick` interval, and added `extraData` to `<FlatList>`.
+  - Reconciled authoritative `dwell_arrived_at` timestamps across offline/online transitions so offline minutes add up seamlessly.
+- **Map Callout Snap, Cold-Start Pin Sync & Zoom-Gated Pills (`FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`, `FamilyTrackerScreen.tsx`)**:
+  - Synced native `MarkerBitmapModule` bitmaps into the active MapLibre style via `ensureIconInActiveStyle` + `1.2s` watchdog, enabled ground halos for all active members, and removed forward `beforeId` references.
+  - Added zoom-gated status pill enter/exit animations (`>= 14.8` / `< 14.2`), bitmap-refreshed `MemberCalloutAnnotation` morphing (`expandAnim`), and smooth exit animations before unmounting top alert banners.
+- **Charging & Power State Flicker (`FamilyTrackerScreen.tsx`, `schema.sql`)**:
+  - Added `livePeerPowerRef`, 2-sample unplug debouncing (`stabilizeOwnPowerState`), tiered `tracker` upsert fallbacks (`is_charging`, `low_power_mode`), and `batteryPct !== null` offline callout guards.
+- **Clean Offline Labels (`ActivityTelemetryService.ts`, `FamilyMapNative3D.tsx`, `FamilyMapExpo.tsx`, `FamilyActionSheet.tsx`, `FamilyTrackerScreen.tsx`)**:
+  - Removed redundant `"Offline • timer running"`, `"Viewing (name) • Inactive (...)"`, and duplicate `"Offline • from ..."` secondary lines.
+
+---
+
 ## [3.0.1] - 2026-11-29
 
 ### Added
