@@ -112,8 +112,8 @@ export function getTrackingStatus(updatedAt?: string | null, hasCoordinates: boo
         fromAgo = `from ${diffDays}d ago`;
     }
 
-    // Active threshold: updated within the last 5 minutes (Active now)
-    if (diffMin < 5) {
+    // Active threshold: updated within the last 2 minutes (heartbeat runs every 20s)
+    if (diffMs <= 2 * 60 * 1000) {
         return {
             isActive: true,
             label: 'Active',
@@ -121,19 +121,6 @@ export function getTrackingStatus(updatedAt?: string | null, hasCoordinates: boo
             inactiveDuration: 'Active now',
             color: '#22C55E',
             fromAgo: fromAgo || 'from just now',
-        };
-    }
-
-    // Stationary threshold: updated within 5 to 15 minutes.
-    // Devices that are stationary or in background mode remain fully ACTIVE.
-    if (diffMin < 15) {
-        return {
-            isActive: true,
-            label: 'Active',
-            timeAgo: `${diffMin}m ago`,
-            inactiveDuration: 'Active (Stationary)',
-            color: '#22C55E',
-            fromAgo,
         };
     }
 

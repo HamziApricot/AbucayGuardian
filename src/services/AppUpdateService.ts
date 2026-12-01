@@ -68,8 +68,8 @@ export async function getCurrentAppVersion(): Promise<{
   }
 
   return {
-    versionName: Constants.expoConfig?.version || '3.5.0',
-    versionCode: Number(Constants.expoConfig?.android?.versionCode) || 8,
+    versionName: Constants.expoConfig?.version || '4.0.0',
+    versionCode: Number(Constants.expoConfig?.android?.versionCode) || 9,
   };
 }
 

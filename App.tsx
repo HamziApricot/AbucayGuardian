@@ -7,11 +7,13 @@ import { StatusBar } from 'expo-status-bar';
 import * as Location from 'expo-location';
 import * as SplashScreen from 'expo-splash-screen';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
+import { FamilyProvider } from './src/context/FamilyContext';
 
 SplashScreen.preventAutoHideAsync().catch(() => { });
 import AppNavigator from './src/navigation/AppNavigator';
 import { AlertProvider, useAlert } from './src/context/AlertContext';
 import { AlertManager } from './src/components/AlertManager';
+import { GlobalPlaceActivityPopup } from './src/components/GlobalPlaceActivityPopup';
 import { NDRRMCEmergencyModal, type NDRRMCEmergencyAlertData } from './src/components/NDRRMCEmergencyModal';
 import {
     initEmergencyNotifications,
@@ -42,7 +44,10 @@ import { syncNativeCovertSOSState } from './src/services/SilentSOSService';
 import { UpdatePromptModal } from './src/components/UpdatePromptModal';
 import { checkForAppUpdate, type AppUpdateInfo } from './src/services/AppUpdateService';
 import NetInfo from '@react-native-community/netinfo';
-import { flushPendingActivityQueue } from './src/services/ActivityTelemetryService';
+import { flushPendingActivityQueue, startGlobalFamilyActivityMonitor } from './src/services/ActivityTelemetryService';
+import { syncCircleGeofences } from './src/services/GeofenceMonitorService';
+import { HOME_UPDATED_EVENT } from './src/services/HomeService';
+import { PLACES_UPDATED_EVENT } from './src/services/PlaceService';
 import { CrashCheckInModal } from './src/components/CrashCheckInModal';
 import {
     type CrashDetectionEvent,
@@ -599,6 +604,27 @@ function GlobalEmergencyWatcher({ children }: { children: React.ReactNode }) {
         };
     }, [user?.id]);
 
+    // Global activity monitor + OS geofence sync
+    useEffect(() => {
+        if (!user?.id) return;
+
+        const stopMonitor = startGlobalFamilyActivityMonitor(user.id);
+        syncCircleGeofences(user.id);
+
+        const homeSub = DeviceEventEmitter.addListener(HOME_UPDATED_EVENT, () => {
+            syncCircleGeofences(user.id!);
+        });
+        const placeSub = DeviceEventEmitter.addListener(PLACES_UPDATED_EVENT, () => {
+            syncCircleGeofences(user.id!);
+        });
+
+        return () => {
+            stopMonitor();
+            homeSub.remove();
+            placeSub.remove();
+        };
+    }, [user?.id]);
+
     return (
         <>
             {children}
@@ -662,15 +688,24 @@ export default function App() {
     return (
         <SafeAreaProvider>
             <AuthProvider>
-                <AlertProvider>
-                    <GlobalEmergencyWatcher>
-                        <NavigationContainer ref={navigationRef}>
-                            <StatusBar style="light" />
-                            <AppNavigator />
-                            <AlertManager />
-                        </NavigationContainer>
-                    </GlobalEmergencyWatcher>
-                </AlertProvider>
+                <FamilyProvider>
+                    <AlertProvider>
+                        <GlobalEmergencyWatcher>
+                            <NavigationContainer ref={navigationRef}>
+                                <StatusBar style="light" />
+                                <AppNavigator />
+                                <AlertManager />
+                                <GlobalPlaceActivityPopup
+                                    onLocateMember={(userId) => {
+                                        if (navigationRef.isReady()) {
+                                            (navigationRef as any).navigate('Tracker', { focusUserId: userId });
+                                        }
+                                    }}
+                                />
+                            </NavigationContainer>
+                        </GlobalEmergencyWatcher>
+                    </AlertProvider>
+                </FamilyProvider>
             </AuthProvider>
             {!splashFinished && (
                 <FullscreenSplash onFinish={() => setSplashFinished(true)} />

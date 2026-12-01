@@ -2,6 +2,28 @@
 
 All notable changes to **Abucay Guardian** are documented in this file.
 
+## [4.0.0] - 2026-11-30
+
+### Added
+- **Offline Survival Tools Screen (`SurvivalToolsScreen.tsx`, `SurvivalToolsModule.kt`, `EmergencyAudioPackage.kt`, `AppNavigator.tsx`, `HomeScreen.tsx`)**:
+  - **Automated Morse Code & Strobe Flashlight**: Broadcasts standard `··· --- ···` (SOS) or Rapid Strobe via the rear LED flash (`CameraManager.setTorchMode`), paired with an optional full-screen high-contrast alternating red/white emergency flash overlay.
+  - **High-Frequency Acoustic Rescue Whistle (3,000–4,000 Hz)**: Native Android `AudioTrack` PCM synthesizer (`3,200 Hz`, `3,500 Hz`, `3,800 Hz`, and `Dual Warble 3.4k + 3.8k Hz`) with automatic max-volume boost and restore.
+  - **Offline Compass & Barometric Altimeter**: Uses `Magnetometer` (plus `Location.watchHeadingAsync` when available) for true/magnetic heading and `Barometer` for pressure (`hPa`), estimated ASL altitude, and a **Set Zero (Ground)** relative elevation tracker for flash floods and storm surges.
+- **Manual Reload & Pull-to-Refresh (`FamilyTrackerScreen.tsx`, `FamilyMembersScreen.tsx`)**:
+  - Added a top-left **Reload** chip and bottom **Reload Family Members** button on the Family Tracker, plus header **Reload** button, pull-to-refresh, and live green lightning charging chips on Family Members.
+- **Version Bump (`app.json`, `package.json`, `package-lock.json`, `android/app/build.gradle`, `AppUpdateService.ts`, `ProfileScreen.tsx`)**:
+  - Updated app version to `4.0.0` and Android `versionCode` to `9`.
+
+### Fixed
+- **Force-Stop Dwell Recovery & Departure Hysteresis (`HomeService.ts`, `ActivityTelemetryService.ts`, `FamilyTrackerScreen.tsx`)**:
+  - Added `restoreOwnDwellFromServer()` on cold start before the first location upsert, required `5` consecutive outside fixes over `>= 25s` (ignoring fixes `> 35m`) before clearing Home/Place dwell, gated `homesLoaded` on `familyLoaded`, and removed the `|| homes[0]` fallback.
+- **Online/Active Status Sync Across Screens (`FamilyMembersScreen.tsx`, `FamilyTrackerScreen.tsx`)**:
+  - Kept the shared `'family-broadcast'` Realtime channel alive on `FamilyMembersScreen` unmount, refreshed `FamilyTrackerScreen` on tab focus with `focusUserId` auto-focus, retained freshest `livePeerTimestampRef` timestamps, and aligned `hasLocation` / `NetInfo` checks.
+- **Android R8 Release Build (`SurvivalToolsModule.kt`, `package.json`)**:
+  - Replaced unused `expo-av` with native `AudioTrack` synthesis so `minifyReleaseWithR8` compiles cleanly.
+
+---
+
 ## [3.5.0] - 2026-11-29
 
 ### Added

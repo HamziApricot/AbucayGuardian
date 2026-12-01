@@ -13,7 +13,8 @@ class EmergencyAudioPackage : ReactPackage {
             CovertSOSModule(reactContext),
             AppUpdaterModule(reactContext),
             CrashDetectionModule(reactContext),
-            MarkerBitmapModule(reactContext)
+            MarkerBitmapModule(reactContext),
+            SurvivalToolsModule(reactContext)
         )
     }
 

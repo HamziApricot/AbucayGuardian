@@ -321,7 +321,7 @@ const AnimatedFamilyMarker: React.FC<{
     setTracksViewChanges(true);
     const timer = setTimeout(() => {
       setTracksViewChanges(false);
-    }, 350);
+    }, 1200); // Give Android Google Maps enough time to decode remote avatar images
     return () => clearTimeout(timer);
   }, [
     member.avatarUrl,
@@ -335,10 +335,22 @@ const AnimatedFamilyMarker: React.FC<{
     member.isSOS,
   ]);
 
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!member.isAtHome && !member.statusLabel) return;
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+      setTracksViewChanges(true);
+      setTimeout(() => setTracksViewChanges(false), 150);
+    }, 30_000);
+    return () => clearInterval(interval);
+  }, [member.isAtHome, member.statusLabel]);
+
   const isBadgeOpen = renderPill;
   const atHomeLabel =
     member.isAtHome && !isSOS
-      ? formatAtHomeDuration(member.atHomeSinceMs ?? Date.now())
+      ? formatAtHomeDuration(member.atHomeSinceMs ?? nowMs, nowMs)
       : null;
   const displayStatusLabel = member.statusLabel || atHomeLabel;
   const statusAccent = member.badgeColor || (member.isAtHome ? '#4F46E5' : markerColor);
@@ -768,8 +780,8 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
                 return prev;
               });
               setShowStatusPills((prev) => {
-                if (!prev && approxZoom >= 14.8) return true;
-                if (prev && approxZoom < 14.2) return false;
+                if (!prev && approxZoom >= 11.5) return true;
+                if (prev && approxZoom < 10.8) return false;
                 return prev;
               });
             }
@@ -907,7 +919,12 @@ export const FamilyMapExpo = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>(
             const isTarget = navigationRoute && (member.id === navigationRoute.targetMemberId || member.name === navigationRoute.label);
             const isNavigating = Boolean(navigationRoute);
             const isSelected = member.id === activeSelectedId || isTarget || (isNavigating && isSelf);
-            const status = getTrackingStatus(member.lastUpdated, true);
+            const rawStatus = getTrackingStatus(member.lastUpdated, true);
+            const status = {
+              ...rawStatus,
+              isActive: Boolean(member.isOnline),
+              color: member.isOnline ? '#22C55E' : '#94A3B8',
+            };
             const markerColor = member.isSOS ? '#DC2626' : isSelf ? '#2563EB' : isTarget ? '#10B981' : (member.color || Colors.tracker);
             const [smoothLng, smoothLat] = smoothCoords[member.id] ?? [member.longitude, member.latitude];
             const smoothedMember =

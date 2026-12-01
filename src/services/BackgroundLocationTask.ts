@@ -5,7 +5,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../lib/supabase';
 import { getDeviceBatteryLevel, getDevicePowerState } from './batteryService';
 import { reportLocationToCrashDetector } from './CrashDetectionService';
-import { evaluateOwnActivityAndNotify, flushPendingActivityQueue } from './ActivityTelemetryService';
+import { evaluateOwnActivityAndNotify, flushPendingActivityQueue, getOwnActiveDwellState } from './ActivityTelemetryService';
+import { recordLocationUpdateInterval } from './LocationUpdateResearchService';
 
 export const BACKGROUND_LOCATION_TASK = 'ABUCAY_BACKGROUND_LOCATION_TASK';
 const USER_ID_KEY = 'ABUCAY_BACKGROUND_USER_ID';
@@ -52,22 +53,33 @@ try {
           try {
             const userId = await AsyncStorage.getItem(USER_ID_KEY);
             if (userId) {
-              evaluateOwnActivityAndNotify({
+              await evaluateOwnActivityAndNotify({
                 userId,
                 lat: latitude,
                 lng: longitude,
                 speedMs: speed,
                 accuracyM: accuracy,
-              })
-                .then(() => flushPendingActivityQueue(userId))
-                .catch(() => {});
+              }).catch(() => {});
+              flushPendingActivityQueue(userId).catch(() => {});
+
+              const ownDwell = await getOwnActiveDwellState(userId).catch(() => null);
+              const dwellPayload = ownDwell
+                ? {
+                    dwell_place_id: ownDwell.placeId,
+                    dwell_place_label: ownDwell.label,
+                    dwell_category: ownDwell.category,
+                    dwell_arrived_at: new Date(ownDwell.arrivedAtMs).toISOString(),
+                  }
+                : {};
+
               const powerInfo = await getDevicePowerState().catch(() => null);
               const battery = powerInfo?.level ?? (await getDeviceBatteryLevel().catch(() => null));
               const isCharging = powerInfo?.isCharging ?? false;
               const lowPowerMode = powerInfo?.lowPowerMode ?? false;
 
-              // 1. Sync user's real-time position to Supabase tracker table
-              await supabase.from('tracker').upsert({
+              const intervalStartMs = Date.now();
+              // 1. Sync user's real-time position & dwell state to Supabase tracker table
+              const { error: trackerErr } = await supabase.from('tracker').upsert({
                 user_id: userId,
                 lat: latitude,
                 lng: longitude,
@@ -75,8 +87,26 @@ try {
                 speed,
                 battery,
                 heading,
+                is_charging: isCharging,
+                low_power_mode: lowPowerMode,
                 updated_at: nowIso,
+                ...dwellPayload,
               }, { onConflict: 'user_id' });
+
+              if (!trackerErr) {
+                const intervalEndMs = Date.now();
+                recordLocationUpdateInterval({
+                  userId,
+                  source: 'background_task',
+                  startTimestampMs: intervalStartMs,
+                  endTimestampMs: intervalEndMs,
+                  newUpdatedAtIso: nowIso,
+                  lat: latitude,
+                  lng: longitude,
+                  accuracy,
+                  speed,
+                }).catch(() => {});
+              }
 
               // 2. Update users table with latest coordinates
               await supabase.from('users').update({
@@ -113,6 +143,7 @@ try {
                   low_power_mode: lowPowerMode,
                   heading,
                   updated_at: nowIso,
+                  ...dwellPayload,
                 },
               }).catch(() => {});
 

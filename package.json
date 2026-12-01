@@ -1,6 +1,6 @@
 {
   "name": "abucay-guardian",
-  "version": "3.5.0",
+  "version": "4.9.0",
   "main": "index.js",
   "scripts": {
     "postinstall": "node scripts/patch-rn-cmake.js",

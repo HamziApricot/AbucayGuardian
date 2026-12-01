@@ -198,25 +198,34 @@ export async function saveUserPlace(params: {
   };
 
   // Persist to shared Supabase table so offline/closed family apps fetch it on open
-  supabase
-    .from('family_places')
-    .upsert(
-      {
-        id: place.id,
-        user_id: place.userId,
-        owner_name: place.ownerName,
-        category: place.category,
-        label: place.label,
-        address: place.address,
-        latitude: place.latitude,
-        longitude: place.longitude,
-        radius_meters: place.radiusMeters,
-        color: place.color,
-        updated_at: place.updatedAt,
-      },
-      { onConflict: 'id' }
-    )
-    .then(() => {}, () => {});
+  try {
+    const { error } = await supabase
+      .from('family_places')
+      .upsert(
+        {
+          id: place.id,
+          user_id: place.userId,
+          owner_name: place.ownerName,
+          category: place.category,
+          label: place.label,
+          address: place.address,
+          latitude: place.latitude,
+          longitude: place.longitude,
+          radius_meters: place.radiusMeters,
+          color: place.color,
+          updated_at: place.updatedAt,
+        },
+        { onConflict: 'id' }
+      );
+
+    if (error) {
+      const latestOwn = await getSavedPlaces(params.userId);
+      await supabase
+        .from('users')
+        .update({ saved_places: [place, ...latestOwn.filter((p) => p.id !== place.id)] })
+        .eq('id', params.userId);
+    }
+  } catch {}
 
   const existing = await getSavedPlaces(params.userId);
   const updatedList = [place, ...existing.filter((p) => p.id !== place.id)];
@@ -321,8 +330,26 @@ export async function getAllCirclePlaces(
 
   const ownPlaces = await getSavedPlaces(currentUserId);
   const cachedPeerPlaces = await getCachedPeerSavedPlaces(currentUserId);
-  const allIds = Array.from(new Set([currentUserId, ...peerUserIds]));
 
+  let resolvedPeerIds = peerUserIds.filter((id) => Boolean(id && id !== currentUserId));
+  if (resolvedPeerIds.length === 0) {
+    try {
+      const { data: links } = await supabase
+        .from('family_members')
+        .select('user_id, member_user_id')
+        .or(`user_id.eq.${currentUserId},member_user_id.eq.${currentUserId}`);
+
+      resolvedPeerIds = Array.from(
+        new Set(
+          (links || [])
+            .flatMap((r: any) => [r.user_id, r.member_user_id])
+            .filter((id: any): id is string => Boolean(id && id !== currentUserId))
+        )
+      );
+    } catch {}
+  }
+
+  const allIds = Array.from(new Set([currentUserId, ...resolvedPeerIds]));
   let remotePlaces: SavedPlace[] = [];
   try {
     const { data, error } = await supabase
@@ -355,6 +382,26 @@ export async function getAllCirclePlaces(
       }
       for (const [peerId, list] of Object.entries(byPeer)) {
         await cachePeerSavedPlaces(currentUserId, peerId, list);
+      }
+    } else {
+      // Fallback: read users.saved_places JSONB
+      const { data: userRows } = await supabase
+        .from('users')
+        .select('id, saved_places')
+        .in('id', allIds);
+
+      for (const u of (userRows as any[]) || []) {
+        if (Array.isArray(u.saved_places)) {
+          for (const p of u.saved_places) {
+            if (isValidPlaceCoord(Number(p.latitude), Number(p.longitude))) {
+              remotePlaces.push({
+                ...p,
+                userId: u.id,
+                radiusMeters: normalizeZoneRadius(p.radiusMeters, DEFAULT_PLACE_RADIUS_METERS),
+              });
+            }
+          }
+        }
       }
     }
   } catch {}

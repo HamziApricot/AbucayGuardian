@@ -105,19 +105,28 @@ export class LocationTrackingService {
     // 4. Configure the tracking engine
     const config = {
       geolocation: {
-        desiredAccuracy: 0, // High
-        distanceFilter: 15, // Minimum meters moved before sampling when moving
-        stationaryRadius: 25, // Meters within which device is marked stationary
-        stopTimeout: 5, // Minutes to wait after stopping before turning off high-power GPS
+        desiredAccuracy: bgGeo.DESIRED_ACCURACY_HIGH ?? 0,
+        distanceFilter: 10, // Dynamic elasticity scales this automatically with speed
+        elasticityMultiplier: 1.5,
+        stopTimeout: 3, // Minutes of stillness before dropping stationary geofence
+        stationaryRadius: 50, // 50m stationary exit bubble
+        locationUpdateInterval: 3000,
+        fastestLocationUpdateInterval: 1500,
         activityType: 2, // OtherNavigation
       },
       activity: {
         disableMotionActivityUpdates: false,
+        activityRecognitionInterval: 5000, // Poll OS Motion Coprocessor every 5s
+        minimumActivityRecognitionConfidence: 75, // Require >= 75% OS confidence
+        motionTriggerDelay: 4000, // Android: ignore brief 4s phone pickups
+        disableStopDetection: false,
+        stopOnStationary: false, // Keep listening for next motion wake-up
       },
       app: {
         stopOnTerminate: false, // Continue tracking if user kills app
         startOnBoot: true,      // Resuscitate after phone restarts
         enableHeadless: true,   // Execute background task when JS is not running
+        heartbeatInterval: 60,
         notification: {
           title: 'Family Sharing Active',
           text: 'Sharing live location with your family circle.',

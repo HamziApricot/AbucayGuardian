@@ -204,6 +204,7 @@ export default function HomeScreen({ navigation }: Props) {
                     <QuickCard icon="location" label="Tracker" color={Colors.tracker} onPress={() => navigation.navigate('Tracker')} />
                     <QuickCard icon="people" label="Family" color={Colors.family} onPress={() => navigation.navigate('Family')} />
                     <QuickCard icon="clipboard" label="Emergency Plan" color={Colors.emergencyPlan} onPress={() => navigation.navigate('EmergencyPlan')} />
+                    <QuickCard icon="construct" label="Survival Tools" color="#EA580C" onPress={() => navigation.navigate('Tools')} />
                     <QuickCard icon="person" label="Profile" color={Colors.secondary} onPress={() => navigation.navigate('Profile')} />
                 </View>
             </View>

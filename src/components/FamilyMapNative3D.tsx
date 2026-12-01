@@ -51,8 +51,8 @@ const SATELLITE_TILE_URLS = [
 ];
 const AUTO_SATELLITE_ON_ZOOM = 17.4;
 const AUTO_SATELLITE_OFF_ZOOM = 17.0;
-const STATUS_PILL_SHOW_ZOOM = 14.8;
-const STATUS_PILL_HIDE_ZOOM = 14.2;
+const STATUS_PILL_SHOW_ZOOM = 11.5;
+const STATUS_PILL_HIDE_ZOOM = 10.8;
 
 export const OPENFREEMAP_STYLES = {
   liberty: 'https://tiles.openfreemap.org/styles/liberty',
@@ -77,7 +77,7 @@ const SafetyMarkersOverlay: React.FC<{ centerLat?: number; centerLng?: number; M
       lat + 0.08,
       lng + 0.08,
     ];
-    fetchAndCacheSafetyPOIs(bbox).then(setSafetyGeoJSON).catch(() => {});
+    fetchAndCacheSafetyPOIs(bbox).then(setSafetyGeoJSON).catch(() => { });
   }, [centerLat, centerLng]);
 
   return (
@@ -263,13 +263,18 @@ function getMemberVisualSpec(
   const isSelf = member.relationship === 'You';
   const isTarget = Boolean(
     navigationRoute &&
-      (member.id === navigationRoute.targetMemberId || member.name === navigationRoute.label)
+    (member.id === navigationRoute.targetMemberId || member.name === navigationRoute.label)
   );
   const isNavigating = Boolean(navigationRoute);
   const isSelected = member.id === activeSelectedId || isTarget || (isNavigating && isSelf);
   const isSOS = Boolean(member.isSOS);
-  const status = getTrackingStatus(member.lastUpdated, true);
-  const statusColor = isSOS ? '#DC2626' : member.speed > 1 ? '#22C55E' : status.color;
+  const rawStatus = getTrackingStatus(member.lastUpdated, true);
+  const status = {
+    ...rawStatus,
+    isActive: Boolean(member.isOnline),
+    color: member.isOnline ? '#22C55E' : '#94A3B8',
+  };
+  const statusColor = isSOS ? '#DC2626' : (member.isOnline || member.speed > 1) ? '#22C55E' : status.color;
   const markerColor = isSelf ? '#2563EB' : isTarget ? '#10B981' : (member.color || '#2176AE');
   const effectiveMarkerColor = isSOS ? '#DC2626' : markerColor;
   const ringColor = isSOS ? '#DC2626' : isSelf && isNavigating ? '#2563EB' : effectiveMarkerColor;
@@ -284,19 +289,19 @@ function getMemberVisualSpec(
   const batteryColor = isCharging
     ? '#059669'
     : batteryPct != null && batteryPct <= 20
-    ? '#DC2626'
-    : batteryPct != null && batteryPct <= 50
-    ? '#D97706'
-    : '#16A34A';
+      ? '#DC2626'
+      : batteryPct != null && batteryPct <= 50
+        ? '#D97706'
+        : '#16A34A';
   const batteryHealthStr = isCharging
     ? 'Charging'
     : batteryPct != null && batteryPct <= 15
-    ? 'Critical'
-    : batteryPct != null && batteryPct <= 25
-    ? 'Low'
-    : batteryPct != null && batteryPct <= 50
-    ? 'Fair'
-    : 'Good';
+      ? 'Critical'
+      : batteryPct != null && batteryPct <= 25
+        ? 'Low'
+        : batteryPct != null && batteryPct <= 50
+          ? 'Fair'
+          : 'Good';
 
   const initials =
     (member.name || '?')
@@ -372,7 +377,7 @@ const MemberCalloutAnnotation: React.FC<{
     lastRefreshMsRef.current = now;
     try {
       annotationRef.current?.refresh?.();
-    } catch {}
+    } catch { }
   }, [isViewAnnotation]);
 
   // Forward animation ticks to MapLibre's ViewAnnotation bitmap texture
@@ -571,12 +576,12 @@ const MemberCalloutAnnotation: React.FC<{
                   : (member.statusArrivedAtMs ?? member.atHomeSinceMs) != null
                     ? formatSinceClockTime((member.statusArrivedAtMs ?? member.atHomeSinceMs)!)
                     : isSelf
-                    ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                    : status.isActive
-                      ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
-                      : member.statusKind === 'offline'
-                        ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
-                        : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
+                      ? `${member.speed > 1 ? `${Math.round(member.speed * 3.6)} km/h • ` : ''}Live GPS${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                      : status.isActive
+                        ? `${member.speed > 1 ? `Moving ${Math.round(member.speed * 3.6)} km/h` : 'Stationary'}${batteryPct !== null ? ` • ${isCharging ? '⚡' : '🔋'} ${batteryPct}% ${batteryHealthStr}` : ''} • ±${Math.round(member.accuracy || 5)}m`
+                        : member.statusKind === 'offline'
+                          ? (batteryPct !== null ? `${isCharging ? '⚡' : '🔋'} ${batteryPct}%` : `Offline • ${status.fromAgo}`)
+                          : `Offline • ${status.fromAgo}${batteryPct !== null ? ` • ${isCharging ? '⚡' : ''}${batteryPct}%` : ''}`}
               </Text>
             )}
           </Animated.View>
@@ -658,7 +663,7 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
 
     const ensureIconInActiveStyle = React.useCallback(async (iconId: string) => {
       knownIconsRef.current.add(iconId);
-      if (styleLoadedTickRef.current > 0 && NativeMarkerBitmap?.syncCachedIcons) {
+      if (NativeMarkerBitmap?.syncCachedIcons) {
         await NativeMarkerBitmap.syncCachedIcons([iconId]).catch(() => 0);
       }
     }, []);
@@ -666,12 +671,14 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const [markerSprites, setMarkerSprites] = useState<{
       readyIcons: Record<string, true>;
       pinIconByMember: Record<string, string>;
+      fallbackPinByMember: Record<string, string>;
       compassIconByColor: Record<string, string>;
       homeIconByUser: Record<string, string>;
       placeIconById: Record<string, string>;
     }>({
       readyIcons: {},
       pinIconByMember: {},
+      fallbackPinByMember: {},
       compassIconByColor: {},
       homeIconByUser: {},
       placeIconById: {},
@@ -690,12 +697,9 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
     const retryTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
     useEffect(() => {
-      const hasHomeMember = members.some((m) => m.isAtHome);
-      if (!hasHomeMember) return;
-      setNowMs(Date.now());
       const interval = setInterval(() => setNowMs(Date.now()), 30_000);
       return () => clearInterval(interval);
-    }, [members]);
+    }, []);
 
     useEffect(() => {
       isMountedRef.current = true;
@@ -824,8 +828,8 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         if (!alreadyCommitted && !alreadyInFlight) {
           inFlightPinSigRef.current[member.id] = fullSig;
 
-          // Paint instant initials fallback while remote avatar downloads
-          if (member.avatarUrl && !hasInitialPinRef.current[member.id]) {
+          // Paint instant initials fallback while remote avatar downloads (or when avatarUrl is null)
+          if (!hasInitialPinRef.current[member.id]) {
             hasInitialPinRef.current[member.id] = true;
             NativeMarkerBitmap.renderMemberPin({
               memberId: member.id,
@@ -847,16 +851,18 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
                 if (!isMountedRef.current) return;
                 await ensureIconInActiveStyle(res.iconId);
                 if (!isMountedRef.current) return;
-                setMarkerSprites((prev) => {
-                  if (prev.pinIconByMember[member.id]) return prev;
-                  return {
-                    ...prev,
-                    readyIcons: { ...prev.readyIcons, [res.iconId]: true },
-                    pinIconByMember: { ...prev.pinIconByMember, [member.id]: res.iconId },
-                  };
-                });
+                setMarkerSprites((prev) => ({
+                  ...prev,
+                  readyIcons: { ...prev.readyIcons, [res.iconId]: true },
+                  fallbackPinByMember: { ...prev.fallbackPinByMember, [member.id]: res.iconId },
+                  pinIconByMember: prev.pinIconByMember[member.id]
+                    ? prev.pinIconByMember
+                    : { ...prev.pinIconByMember, [member.id]: res.iconId },
+                }));
               })
-              .catch(() => {});
+              .catch(() => {
+                delete hasInitialPinRef.current[member.id];
+              });
           }
 
           NativeMarkerBitmap.renderMemberPin({
@@ -1101,13 +1107,27 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
       return { type: 'FeatureCollection' as const, features };
     }, [displayedMembers, activeSelectedId, navigationRoute, markerSprites.compassIconByColor, markerSprites.readyIcons, styleLoadedTick, smoothCoords]);
 
+    useEffect(() => {
+      if (styleLoadedTick === 0 || !NativeMarkerBitmap?.syncCachedIcons) return;
+      const ids = Array.from(knownIconsRef.current);
+      if (ids.length === 0) return;
+      NativeMarkerBitmap.syncCachedIcons(ids).catch(() => 0);
+    }, [styleLoadedTick, markerSprites.pinIconByMember, markerSprites.fallbackPinByMember]);
+
     const memberPinsGeoJSON = useMemo(() => {
       const features: GeoJSON.Feature[] = [];
       if (styleLoadedTick === 0) return { type: 'FeatureCollection' as const, features };
       for (const m of displayedMembers) {
         const spec = getMemberVisualSpec(m, activeSelectedId, navigationRoute);
-        const pinIcon = markerSprites.pinIconByMember[m.id];
-        if (!pinIcon || !markerSprites.readyIcons[pinIcon]) continue;
+        const primaryIcon = markerSprites.pinIconByMember[m.id];
+        const fallbackIcon = markerSprites.fallbackPinByMember[m.id];
+        const pinIcon =
+          primaryIcon && markerSprites.readyIcons[primaryIcon]
+            ? primaryIcon
+            : fallbackIcon && markerSprites.readyIcons[fallbackIcon]
+              ? fallbackIcon
+              : null;
+        if (!pinIcon) continue;
         const coord = smoothCoords[m.id] ?? [m.longitude, m.latitude];
         if (!isValidCoord(coord[0], coord[1])) continue;
         features.push({
@@ -1122,7 +1142,16 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         });
       }
       return { type: 'FeatureCollection' as const, features };
-    }, [displayedMembers, activeSelectedId, navigationRoute, markerSprites.pinIconByMember, markerSprites.readyIcons, styleLoadedTick, smoothCoords]);
+    }, [
+      displayedMembers,
+      activeSelectedId,
+      navigationRoute,
+      markerSprites.pinIconByMember,
+      markerSprites.fallbackPinByMember,
+      markerSprites.readyIcons,
+      styleLoadedTick,
+      smoothCoords,
+    ]);
 
     const familyHomeZonesGeoJSON = useMemo(() => {
       const features: GeoJSON.Feature[] = [];
@@ -1224,9 +1253,9 @@ export const FamilyMapNative3D = forwardRef<FamilyMap3DHandle, FamilyMap3DProps>
         navigationRoute.coordinates && navigationRoute.coordinates.length > 0
           ? navigationRoute.coordinates.map((c) => [c.longitude, c.latitude])
           : [
-              [navigationRoute.from.longitude, navigationRoute.from.latitude],
-              [navigationRoute.to.longitude, navigationRoute.to.latitude],
-            ];
+            [navigationRoute.from.longitude, navigationRoute.from.latitude],
+            [navigationRoute.to.longitude, navigationRoute.to.latitude],
+          ];
 
       return {
         type: 'FeatureCollection' as const,

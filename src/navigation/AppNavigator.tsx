@@ -25,6 +25,7 @@ import ProceduresScreen from '../screens/ProceduresScreen';
 import FamilyTrackerScreen from '../screens/FamilyTrackerScreen';
 import FamilyMembersScreen from '../screens/FamilyMembersScreen';
 import EmergencyPlanScreen from '../screens/EmergencyPlanScreen';
+import SurvivalToolsScreen from '../screens/SurvivalToolsScreen';
 import ProfileScreen from '../screens/ProfileScreen';
 import DisguisedCalculator from '../components/DisguisedCalculator';
 import { HomeSetupModal } from '../components/HomeSetupModal';
@@ -115,6 +116,7 @@ function HomeStack() {
             <HomeStackNav.Screen name="HomeMain" component={HomeScreen} />
             <HomeStackNav.Screen name="SOS" component={SOSScreen} options={{ presentation: 'fullScreenModal' }} />
             <HomeStackNav.Screen name="EmergencyPlan" component={EmergencyPlanScreen} />
+            <HomeStackNav.Screen name="Tools" component={SurvivalToolsScreen} />
         </HomeStackNav.Navigator>
     );
 }

@@ -83,8 +83,12 @@ export function useAdaptiveMemberCoordinates(
         m.longitude
       );
 
-      // Ignore sub-2.5m stationary GPS jitter when speed is near 0
-      if (distFromTarget < 2.5 && (m.speed ?? 0) < 0.5) {
+      // Ignore stationary GPS jitter within accuracy-scaled deadband when speed is near 0
+      const deadbandMeters = (m.speed ?? 0) < 0.6
+        ? Math.max(7, Math.min(18, (m.accuracy ?? 8) * 0.55))
+        : 2.5;
+
+      if (distFromTarget < deadbandMeters && (m.speed ?? 0) < 0.6) {
         existingTrack.lastServerUpdatedMs = Math.max(existingTrack.lastServerUpdatedMs, serverTs);
         continue;
       }

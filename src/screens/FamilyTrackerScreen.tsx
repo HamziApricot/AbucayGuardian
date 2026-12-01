@@ -3,7 +3,7 @@ import {
     View, Text, StyleSheet, TouchableOpacity, ActivityIndicator,
     FlatList, Image, Animated, PanResponder, Linking, Vibration, Platform, DeviceEventEmitter,
 } from 'react-native';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useRoute } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { useAlert } from '../context/AlertContext';
@@ -14,6 +14,8 @@ import { getDeviceBatteryLevel, getDevicePowerState, subscribeToBatteryHealth } 
 import { Colors, Spacing, BorderRadius } from '../constants/theme';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { useFamily } from '../context/FamilyContext';
+import { smartMotionEngine } from '../services/SmartMotionEngine';
 import { FamilyMember, TrackerLocation } from '../types';
 import { LocationTrackingService, getBackgroundGeolocation } from '../services/LocationTrackingService';
 import { checkBatteryOptimizations } from '../services/batteryOptimization';
@@ -92,6 +94,7 @@ import {
     notifyPeerActivitiesOnReconnect,
     syncAllPlaceDwellMap,
     getOwnActiveDwellState,
+    restoreOwnDwellFromServer,
     getMemberLiveActivityStatus,
     getMemberActivityMap,
     recordIncomingMemberActivity,
@@ -99,6 +102,10 @@ import {
     OWN_ACTIVITY_UPDATED_EVENT,
     type MemberActivitySnapshot,
 } from '../services/ActivityTelemetryService';
+import {
+    recordLocationUpdateInterval,
+    type LocationUpdateSource,
+} from '../services/LocationUpdateResearchService';
 
 /**
  * Calculates bearing angle in degrees (0-360) from coordinate 1 to coordinate 2.
@@ -129,10 +136,54 @@ export interface ActiveSOSDanger {
     relationship?: string;
 }
 
+function computeArrivedAtFromHistory(
+    historyRows: Array<{ lat: number; lng: number; captured_at: string }>,
+    zoneLat: number,
+    zoneLng: number,
+    radiusMeters: number
+): number | null {
+    if (!historyRows || historyRows.length === 0) return null;
+
+    // Sort newest -> oldest
+    const sorted = [...historyRows].sort(
+        (a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at)
+    );
+
+    // Use +35m hysteresis so brief GPS drift does not falsely split a continuous stay
+    const exitThresholdMeters = radiusMeters + 35;
+    let earliestInsideMs: number | null = null;
+
+    for (const row of sorted) {
+        const ts = Date.parse(row.captured_at);
+        if (!Number.isFinite(ts)) continue;
+
+        const dist = calculateDistanceMeters(row.lat, row.lng, zoneLat, zoneLng);
+        if (dist <= exitThresholdMeters) {
+            earliestInsideMs = ts;
+        } else if (earliestInsideMs !== null) {
+            // Found the exact boundary where the member entered the zone
+            break;
+        }
+    }
+
+    return earliestInsideMs;
+}
+
 export default function FamilyTrackerScreen() {
     const { user, userProfile, refreshProfile } = useAuth();
     const insets = useSafeAreaInsets();
+    const route = useRoute<any>();
+    const lastFocusedParamRef = useRef<string | null>(null);
     const { showAlert, showToast } = useAlert();
+    const { isMemberActiveNow } = useFamily();
+
+    useEffect(() => {
+        if (!user?.id) return;
+        smartMotionEngine.start();
+        return () => {
+            smartMotionEngine.stop();
+        };
+    }, [user?.id]);
     const [myLocation, setMyLocation] = useState<{ lat: number; lng: number } | null>(null);
     const [familyLocations, setFamilyLocations] = useState<(FamilyMember & { lat?: number; lng?: number; updated_at?: string; heading?: number | null; is_charging?: boolean; low_power_mode?: boolean })[]>([]);
     const [loading, setLoading] = useState(true);
@@ -149,7 +200,14 @@ export default function FamilyTrackerScreen() {
     const livePeerPowerRef = useRef<
         Record<string, { isCharging: boolean; lowPowerMode: boolean; receivedAtMs: number }>
     >({});
+    const livePeerTimestampRef = useRef<Record<string, string>>({});
     const unplugStreakRef = useRef<number>(0);
+
+    const hasValidCoords = (lat: unknown, lng: unknown): boolean => {
+        const nLat = typeof lat === 'string' ? parseFloat(lat) : Number(lat);
+        const nLng = typeof lng === 'string' ? parseFloat(lng) : Number(lng);
+        return Number.isFinite(nLat) && Number.isFinite(nLng) && (nLat !== 0 || nLng !== 0);
+    };
 
     const stabilizeOwnPowerState = useCallback(
         (rawIsCharging: boolean, rawLowPower: boolean) => {
@@ -211,10 +269,21 @@ export default function FamilyTrackerScreen() {
     const [activeSOSAlerts, setActiveSOSAlerts] = useState<ActiveSOSDanger[]>([]);
     const [familyHomes, setFamilyHomes] = useState<FamilyHomeMarker[]>([]);
     const [homesLoaded, setHomesLoaded] = useState(false);
+    const [placesLoaded, setPlacesLoaded] = useState(false);
+    const dwellReadyRef = useRef(false);
+    const lastSyncedDwellRef = useRef<{ placeId: string; label: string; category: string } | null>(null);
+    const [familyLoaded, setFamilyLoaded] = useState(false);
+    const [reloadingMembers, setReloadingMembers] = useState(false);
     const [homeDwellMap, setHomeDwellMap] = useState<Record<string, number>>({});
     const [homeNowTick, setHomeNowTick] = useState<number>(() => Date.now());
     const [showHomeModal, setShowHomeModal] = useState(false);
     const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
+    const [historyRowsByUser, setHistoryRowsByUser] = useState<Record<string, any[]>>({});
+    const [ownServerDwell, setOwnServerDwell] = useState<{ placeId: string | null; arrivedAtMs: number } | null>(null);
+    const familyHomesRef = useRef<FamilyHomeMarker[]>([]);
+    const savedPlacesRef = useRef<SavedPlace[]>([]);
+    useEffect(() => { familyHomesRef.current = familyHomes; }, [familyHomes]);
+    useEffect(() => { savedPlacesRef.current = savedPlaces; }, [savedPlaces]);
     const [placeDwellMap, setPlaceDwellMap] = useState<
         Record<string, { placeId: string; label: string; category: PlaceCategory; arrivedAtMs: number }>
     >({});
@@ -672,11 +741,13 @@ export default function FamilyTrackerScreen() {
         heading: number = userHeadingRef.current,
         isCharging: boolean = userChargingRef.current,
         lowPowerMode: boolean = userLowPowerRef.current,
-        forceDbSync: boolean = false
+        forceDbSync: boolean = false,
+        updateSource: LocationUpdateSource = 'watch_position'
     ) => {
         if (!user?.id) return;
-        const nowIso = new Date().toISOString();
-        const nowMs = Date.now();
+        const intervalStartMs = Date.now();
+        const nowIso = new Date(intervalStartMs).toISOString();
+        const nowMs = intervalStartMs;
 
         // Always save last known coordinates to local storage for instant offline boot
         saveLastKnownLocation(coords);
@@ -696,24 +767,74 @@ export default function FamilyTrackerScreen() {
         }
 
         const ownDwell = await getOwnActiveDwellState(user.id);
+        const insideAnyKnownZone =
+            familyHomesRef.current.some(
+                (h) => calculateDistanceMeters(coords.lat, coords.lng, h.latitude, h.longitude) <= (h.radiusMeters ?? 85) + 45
+            ) ||
+            savedPlacesRef.current.some(
+                (p) => calculateDistanceMeters(coords.lat, coords.lng, p.latitude, p.longitude) <= (p.radiusMeters ?? 85) + 45
+            );
+
+        // Never overwrite dwell_* with null if we are still inside a zone or dwell hasn't initialized
+        const shouldOmitNullDwell = !ownDwell && (!dwellReadyRef.current || insideAnyKnownZone);
+
+        const prevDwell = lastSyncedDwellRef.current;
+        if (ownDwell && prevDwell?.placeId !== ownDwell.placeId) {
+            lastSyncedDwellRef.current = {
+                placeId: ownDwell.placeId,
+                label: ownDwell.label,
+                category: ownDwell.category,
+            };
+            supabase
+                .from('place_events')
+                .insert({
+                    user_id: user.id,
+                    place_id: ownDwell.placeId,
+                    place_label: ownDwell.label,
+                    place_category: ownDwell.category,
+                    event_type: 'arrived',
+                    lat: coords.lat,
+                    lng: coords.lng,
+                    occurred_at: new Date(ownDwell.arrivedAtMs).toISOString(),
+                })
+                .then(() => { }, () => { });
+        } else if (!ownDwell && prevDwell && !insideAnyKnownZone && dwellReadyRef.current) {
+            lastSyncedDwellRef.current = null;
+            supabase
+                .from('place_events')
+                .insert({
+                    user_id: user.id,
+                    place_id: prevDwell.placeId,
+                    place_label: prevDwell.label,
+                    place_category: prevDwell.category,
+                    event_type: 'left',
+                    lat: coords.lat,
+                    lng: coords.lng,
+                    occurred_at: nowIso,
+                })
+                .then(() => { }, () => { });
+        }
+
         const dwellPayload = ownDwell
             ? {
-                  dwell_place_id: ownDwell.placeId,
-                  dwell_place_label: ownDwell.label,
-                  dwell_category: ownDwell.category,
-                  dwell_arrived_at: new Date(ownDwell.arrivedAtMs).toISOString(),
-              }
-            : {
-                  dwell_place_id: null,
-                  dwell_place_label: null,
-                  dwell_category: null,
-                  dwell_arrived_at: null,
-              };
+                dwell_place_id: ownDwell.placeId,
+                dwell_place_label: ownDwell.label,
+                dwell_category: ownDwell.category,
+                dwell_arrived_at: new Date(ownDwell.arrivedAtMs).toISOString(),
+            }
+            : shouldOmitNullDwell
+                ? {}
+                : {
+                    dwell_place_id: null,
+                    dwell_place_label: null,
+                    dwell_category: null,
+                    dwell_arrived_at: null,
+                };
 
         // 1. Peer-to-peer broadcast for instant real-time UI indicator on all circle members' devices (0ms DB latency)
         try {
-            await supabase.channel('family-broadcast').send({
-                type: 'broadcast',
+            const broadcastPayload = {
+                type: 'broadcast' as const,
                 event: 'location_update',
                 payload: {
                     user_id: user.id,
@@ -728,7 +849,11 @@ export default function FamilyTrackerScreen() {
                     updated_at: nowIso,
                     ...dwellPayload,
                 },
-            });
+            };
+            await Promise.allSettled([
+                supabase.channel('family-live-telemetry').send(broadcastPayload),
+                supabase.channel('family-broadcast').send(broadcastPayload),
+            ]);
         } catch { }
 
         // Determine if DB write is needed (moved >= 3m, >= 5s since last DB sync, or battery % / charging changed)
@@ -774,12 +899,11 @@ export default function FamilyTrackerScreen() {
                 ...dwellPayload,
             }, { onConflict: 'user_id' });
 
-            // Tier 2: Heading + power (if dwell_* columns aren't created yet)
+            // Tier 2: Base + dwell (in case heading/power columns differ)
             if (res.error) {
                 res = await supabase.from('tracker').upsert({
                     ...basePayload,
-                    heading,
-                    ...powerPayload,
+                    ...dwellPayload,
                 }, { onConflict: 'user_id' });
             }
 
@@ -788,12 +912,26 @@ export default function FamilyTrackerScreen() {
                 res = await supabase.from('tracker').upsert({ ...basePayload, heading }, { onConflict: 'user_id' });
             }
             if (res.error) {
-                await supabase.from('tracker').upsert({
+                res = await supabase.from('tracker').upsert({
                     user_id: user.id,
                     lat: coords.lat,
                     lng: coords.lng,
                     updated_at: nowIso,
                 }, { onConflict: 'user_id' });
+            }
+            if (!res.error) {
+                const intervalEndMs = Date.now();
+                recordLocationUpdateInterval({
+                    userId: user.id,
+                    source: updateSource,
+                    startTimestampMs: intervalStartMs,
+                    endTimestampMs: intervalEndMs,
+                    newUpdatedAtIso: nowIso,
+                    lat: coords.lat,
+                    lng: coords.lng,
+                    accuracy,
+                    speed,
+                }).catch(() => {});
             }
         } catch { }
 
@@ -859,14 +997,35 @@ export default function FamilyTrackerScreen() {
                 }
             } catch { }
 
-            syncLocationToSupabaseAndFamily(
+            if (user?.id) {
+                await evaluateOwnActivityAndNotify({
+                    userId: user.id,
+                    senderName: userProfile?.name || user?.user_metadata?.name,
+                    lat: myLocation.lat,
+                    lng: myLocation.lng,
+                    speedMs: userSpeed,
+                    accuracyM: userAccuracy,
+                }).catch(() => { });
+                const ownState = await getOwnActiveDwellState(user.id).catch(() => null);
+                if (ownState?.arrivedAtMs) {
+                    setOwnServerDwell((prev) =>
+                        prev && prev.placeId === ownState.placeId && prev.arrivedAtMs <= ownState.arrivedAtMs
+                            ? prev
+                            : { placeId: ownState.placeId, arrivedAtMs: ownState.arrivedAtMs }
+                    );
+                }
+            }
+
+            await syncLocationToSupabaseAndFamily(
                 myLocation,
                 userSpeed,
                 userAccuracy,
                 freshBattery,
                 userHeadingRef.current,
                 freshCharging,
-                freshLowPower
+                freshLowPower,
+                false,
+                'heartbeat_20s'
             );
         }, 20000);
 
@@ -880,7 +1039,7 @@ export default function FamilyTrackerScreen() {
                 console.log(`[FamilyTracker] Syncing ${queued.length} offline GPS updates to Supabase...`);
                 try {
                     await supabase.from('location_history').insert(queued);
-                } catch {}
+                } catch { }
                 await clearLocationQueue();
             }
         } catch (e) {
@@ -891,14 +1050,14 @@ export default function FamilyTrackerScreen() {
     useEffect(() => {
         // Query initial connection state on mount
         NetInfo.fetch().then((state) => {
-            const online = Boolean(state.isConnected && state.isInternetReachable !== false);
+            const online = Boolean(state.isConnected);
             isLocalOnlineRef.current = online;
             setIsLocalOnline(online);
             wasOnlineRef.current = online;
         });
 
         const unsubscribe = NetInfo.addEventListener(async (state) => {
-            const currentlyOnline = Boolean(state.isConnected && state.isInternetReachable !== false);
+            const currentlyOnline = Boolean(state.isConnected);
             isLocalOnlineRef.current = currentlyOnline;
             setIsLocalOnline(currentlyOnline);
 
@@ -921,7 +1080,7 @@ export default function FamilyTrackerScreen() {
                     }
                     const lastTime = await getLastFetchTimestamp();
                     if (lastTime) setLastFetchTimestamp(lastTime);
-                } catch (e) {}
+                } catch (e) { }
             }
 
             // User was offline, and came BACK online!
@@ -931,7 +1090,7 @@ export default function FamilyTrackerScreen() {
                     message: '📶 Connection restored. Syncing live locations...',
                     type: 'success',
                 });
-                flushPendingActivityQueue(user?.id).catch(() => {});
+                flushPendingActivityQueue(user?.id).catch(() => { });
                 fetchFamilyLocations({ notifyCatchup: true });
                 flushQueuedLocations();
             }
@@ -960,17 +1119,16 @@ export default function FamilyTrackerScreen() {
 
     const selectedMemberStatus = React.useMemo(() => {
         if (!selectedMember) return null;
-        const hasLoc = Boolean(selectedMember.lat && selectedMember.lng);
-        return getTrackingStatus(selectedMember.updated_at, hasLoc);
-    }, [selectedMember]);
+        const isSelf = selectedMember.id === user?.id;
+        const raw = getTrackingStatus(selectedMember.updated_at, true);
+        const active = isSelf ? isLocalOnline : isMemberActiveNow(selectedMember);
+        return { ...raw, isActive: active, color: active ? '#22C55E' : '#94A3B8' };
+    }, [selectedMember, user?.id, isLocalOnline, isMemberActiveNow, homeNowTick]);
 
     const activeCount = React.useMemo(() => {
-        const activeFamily = familyLocations.filter((m) => {
-            const hasLoc = Boolean(m.lat && m.lng);
-            return getTrackingStatus(m.updated_at, hasLoc).isActive;
-        }).length;
+        const activeFamily = familyLocations.filter((m) => isMemberActiveNow(m)).length;
         return activeFamily + (myLocation ? 1 : 0);
-    }, [familyLocations, myLocation]);
+    }, [familyLocations, isMemberActiveNow, myLocation, homeNowTick]);
 
     const refreshFamilyHomes = React.useCallback(async (peersOverride?: FamilyMember[]) => {
         if (!user?.id) return;
@@ -986,8 +1144,10 @@ export default function FamilyTrackerScreen() {
             peerList
         );
         setFamilyHomes(homes);
-        setHomesLoaded(true);
-    }, [user?.id, userProfile?.name, familyLocations]);
+        if (peersOverride || familyLoaded) {
+            setHomesLoaded(true);
+        }
+    }, [user?.id, userProfile?.name, familyLocations, familyLoaded]);
 
     useEffect(() => {
         refreshFamilyHomes();
@@ -1003,6 +1163,7 @@ export default function FamilyTrackerScreen() {
     const refreshSavedPlaces = useCallback(async () => {
         if (!user?.id) {
             setSavedPlaces([]);
+            setPlacesLoaded(true);
             return;
         }
         const peerIds = familyLocations
@@ -1010,11 +1171,12 @@ export default function FamilyTrackerScreen() {
             .filter((id): id is string => Boolean(id && id !== user.id));
         const places = await getAllCirclePlaces(user.id, peerIds);
         setSavedPlaces(places);
+        setPlacesLoaded(true);
     }, [user?.id, familyLocations]);
 
     useEffect(() => {
         refreshSavedPlaces();
-        getMemberActivityMap().then(setMemberActivityMap).catch(() => {});
+        getMemberActivityMap().then(setMemberActivityMap).catch(() => { });
         const placeSub = DeviceEventEmitter.addListener(PLACES_UPDATED_EVENT, () => {
             refreshSavedPlaces();
         });
@@ -1032,20 +1194,7 @@ export default function FamilyTrackerScreen() {
                 const snap = payload?.user_id ? nextMap[payload.user_id] : null;
                 if (snap && snap.userId !== user?.id && snap.kind === 'place') {
                     showMapPlacePopup(snap);
-                    if (payload?.title && payload?.body) {
-                        scheduleLocalFamilyActivityNotification({
-                            title: payload.title,
-                            body: payload.body,
-                            data: {
-                                userId: snap.userId,
-                                kind: 'place',
-                                eventType: snap.eventType,
-                                placeLabel: snap.placeLabel,
-                                lat: snap.lat,
-                                lng: snap.lng,
-                            },
-                        }).catch(() => {});
-                    }
+                    // System notification is handled by startGlobalFamilyActivityMonitor in App.tsx
                 }
             }
         });
@@ -1066,7 +1215,7 @@ export default function FamilyTrackerScreen() {
                     setMapPickAddress(addr);
                 }
             })
-            .catch(() => {})
+            .catch(() => { })
             .finally(() => {
                 if (!cancelled) setIsResolvingPickAddress(false);
             });
@@ -1116,8 +1265,23 @@ export default function FamilyTrackerScreen() {
         useCallback(() => {
             ownSOSDismissedVisitRef.current = false;
             syncOwnActiveSOSOnTracker(true);
-        }, [syncOwnActiveSOSOnTracker])
+            if (user?.id) {
+                fetchFamilyLocations();
+            }
+        }, [syncOwnActiveSOSOnTracker, user?.id])
     );
+
+    useEffect(() => {
+        const targetUserId = route.params?.focusUserId;
+        if (!targetUserId || lastFocusedParamRef.current === targetUserId) return;
+        const target = familyLocations.find(
+            (m) => m.member_user_id === targetUserId || m.id === targetUserId
+        );
+        if (target && target.lat != null && target.lng != null) {
+            lastFocusedParamRef.current = targetUserId;
+            focusOnMember(target.lat, target.lng, target.id, target.name, target.updated_at);
+        }
+    }, [route.params?.focusUserId, familyLocations]);
 
     useEffect(() => {
         if (!user?.id) return;
@@ -1213,20 +1377,104 @@ export default function FamilyTrackerScreen() {
                     const parsed = JSON.parse(cached);
                     if (Array.isArray(parsed) && parsed.length > 0) {
                         setFamilyLocations(parsed);
+                        setFamilyLoaded(true);
                         setLoading(false);
                     }
-                } catch {}
+                } catch { }
             }
         });
 
-        // 3. Immediately load last fetch timestamp
+        // 3. Immediately load last fetch timestamp + pre-hydrate dwell timers from disk so cold launch never flashes <1m
         getLastFetchTimestamp().then((ts) => {
             if (ts) setLastFetchTimestamp(ts);
         });
+        AsyncStorage.getItem('@abucay_home_dwell_v1')
+            .then((raw) => {
+                if (!raw) return;
+                const parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== 'object') return;
+                const hydrated: Record<string, number> = {};
+                for (const [k, entry] of Object.entries<any>(parsed)) {
+                    if (typeof entry?.arrivedAtMs === 'number' && Number.isFinite(entry.arrivedAtMs)) {
+                        hydrated[k] = entry.arrivedAtMs;
+                    }
+                }
+                if (Object.keys(hydrated).length > 0) {
+                    setHomeDwellMap((prev) => (Object.keys(prev).length > 0 ? prev : hydrated));
+                }
+            })
+            .catch(() => { });
+        AsyncStorage.getItem('@abucay_place_dwell_map_v1')
+            .then((raw) => {
+                if (!raw) return;
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+                    setPlaceDwellMap((prev) => (Object.keys(prev).length > 0 ? prev : parsed));
+                }
+            })
+            .catch(() => { });
+        getOwnActiveDwellState(user.id)
+            .then((ownState) => {
+                if (ownState?.arrivedAtMs) {
+                    setOwnServerDwell((prev) =>
+                        prev && prev.arrivedAtMs <= ownState.arrivedAtMs
+                            ? prev
+                            : { placeId: ownState.placeId, arrivedAtMs: ownState.arrivedAtMs }
+                    );
+                }
+            })
+            .catch(() => { });
 
         let locationSub: any = null;
 
         const startTracking = async () => {
+            try {
+                const { data } = await supabase
+                    .from('tracker')
+                    .select('dwell_place_id, dwell_place_label, dwell_category, dwell_arrived_at')
+                    .eq('user_id', user.id)
+                    .single();
+                if (data?.dwell_place_id && data?.dwell_arrived_at) {
+                    const parsedMs = Date.parse(data.dwell_arrived_at);
+                    if (Number.isFinite(parsedMs) && parsedMs <= Date.now()) {
+                        setOwnServerDwell((prev) =>
+                            prev && prev.placeId === data.dwell_place_id && prev.arrivedAtMs <= parsedMs
+                                ? prev
+                                : { placeId: data.dwell_place_id, arrivedAtMs: parsedMs }
+                        );
+                    }
+                    await restoreOwnDwellFromServer(user.id, {
+                        placeId: data.dwell_place_id,
+                        label: data.dwell_place_label,
+                        category: data.dwell_category,
+                        arrivedAtIso: data.dwell_arrived_at,
+                    });
+                } else {
+                    const { data: evRows } = await supabase
+                        .from('place_events')
+                        .select('place_id, place_label, place_category, event_type, occurred_at')
+                        .eq('user_id', user.id)
+                        .order('occurred_at', { ascending: false })
+                        .limit(5);
+                    const latestEv = Array.isArray(evRows) ? evRows[0] : null;
+                    if (latestEv?.event_type === 'arrived' && latestEv?.occurred_at) {
+                        const evMs = Date.parse(latestEv.occurred_at);
+                        if (Number.isFinite(evMs) && evMs <= Date.now()) {
+                            setOwnServerDwell((prev) =>
+                                prev && prev.placeId === latestEv.place_id && prev.arrivedAtMs <= evMs
+                                    ? prev
+                                    : { placeId: latestEv.place_id, arrivedAtMs: evMs }
+                            );
+                            await restoreOwnDwellFromServer(user.id, {
+                                placeId: latestEv.place_id,
+                                label: latestEv.place_label,
+                                category: latestEv.place_category as any,
+                                arrivedAtIso: latestEv.occurred_at,
+                            });
+                        }
+                    }
+                }
+            } catch { }
             locationSub = await requestAndTrack();
             // Start persistent background tracking with Foreground Service notification
             await startBackgroundLocationTracking(user.id);
@@ -1292,14 +1540,14 @@ export default function FamilyTrackerScreen() {
                                     typeof row.is_charging === 'boolean'
                                         ? row.is_charging || Boolean(hasFreshBroadcast && livePower.isCharging)
                                         : hasFreshBroadcast
-                                        ? livePower.isCharging
-                                        : m.is_charging;
+                                            ? livePower.isCharging
+                                            : m.is_charging;
                                 const nextLowPower =
                                     typeof row.low_power_mode === 'boolean'
                                         ? row.low_power_mode
                                         : hasFreshBroadcast
-                                        ? livePower.lowPowerMode
-                                        : m.low_power_mode;
+                                            ? livePower.lowPowerMode
+                                            : m.low_power_mode;
                                 return {
                                     ...m,
                                     lat: row.lat ?? m.lat,
@@ -1311,6 +1559,30 @@ export default function FamilyTrackerScreen() {
                                     low_power_mode: nextLowPower,
                                     heading: computedHeading !== undefined ? computedHeading : m.heading,
                                     updated_at: row.updated_at || new Date().toISOString(),
+                                    dwell_place_id:
+                                        row.dwell_place_id != null
+                                            ? row.dwell_place_id
+                                            : row.dwell_place_id === null && row.dwell_arrived_at === null
+                                                ? null
+                                                : (m as any).dwell_place_id,
+                                    dwell_place_label:
+                                        row.dwell_place_label != null
+                                            ? row.dwell_place_label
+                                            : row.dwell_place_id === null && row.dwell_arrived_at === null
+                                                ? null
+                                                : (m as any).dwell_place_label,
+                                    dwell_category:
+                                        row.dwell_category != null
+                                            ? row.dwell_category
+                                            : row.dwell_place_id === null && row.dwell_arrived_at === null
+                                                ? null
+                                                : (m as any).dwell_category,
+                                    dwell_arrived_at:
+                                        row.dwell_arrived_at != null
+                                            ? row.dwell_arrived_at
+                                            : row.dwell_place_id === null && row.dwell_arrived_at === null
+                                                ? null
+                                                : (m as any).dwell_arrived_at,
                                 };
                             }
                             return m;
@@ -1352,6 +1624,12 @@ export default function FamilyTrackerScreen() {
             .on('broadcast', { event: 'location_update' }, ({ payload }) => {
                 if (!payload || payload.user_id === user.id) return;
 
+                const broadcastUpdatedAt = payload.updated_at || new Date().toISOString();
+                const prevLiveTs = livePeerTimestampRef.current[payload.user_id];
+                if (!prevLiveTs || Date.parse(broadcastUpdatedAt) >= Date.parse(prevLiveTs)) {
+                    livePeerTimestampRef.current[payload.user_id] = broadcastUpdatedAt;
+                }
+
                 if (typeof payload.is_charging === 'boolean') {
                     livePeerPowerRef.current[payload.user_id] = {
                         isCharging: payload.is_charging,
@@ -1386,10 +1664,30 @@ export default function FamilyTrackerScreen() {
                                 low_power_mode: payload.low_power_mode !== undefined ? payload.low_power_mode : m.low_power_mode,
                                 heading: memberHeading !== undefined ? memberHeading : m.heading,
                                 updated_at: payload.updated_at || m.updated_at,
-                                dwell_place_id: payload.dwell_place_id !== undefined ? payload.dwell_place_id : (m as any).dwell_place_id,
-                                dwell_place_label: payload.dwell_place_label !== undefined ? payload.dwell_place_label : (m as any).dwell_place_label,
-                                dwell_category: payload.dwell_category !== undefined ? payload.dwell_category : (m as any).dwell_category,
-                                dwell_arrived_at: payload.dwell_arrived_at !== undefined ? payload.dwell_arrived_at : (m as any).dwell_arrived_at,
+                                dwell_place_id:
+                                    payload.dwell_place_id != null
+                                        ? payload.dwell_place_id
+                                        : payload.dwell_place_id === null && payload.dwell_arrived_at === null
+                                            ? null
+                                            : (m as any).dwell_place_id,
+                                dwell_place_label:
+                                    payload.dwell_place_label != null
+                                        ? payload.dwell_place_label
+                                        : payload.dwell_place_id === null && payload.dwell_arrived_at === null
+                                            ? null
+                                            : (m as any).dwell_place_label,
+                                dwell_category:
+                                    payload.dwell_category != null
+                                        ? payload.dwell_category
+                                        : payload.dwell_place_id === null && payload.dwell_arrived_at === null
+                                            ? null
+                                            : (m as any).dwell_category,
+                                dwell_arrived_at:
+                                    payload.dwell_arrived_at != null
+                                        ? payload.dwell_arrived_at
+                                        : payload.dwell_place_id === null && payload.dwell_arrived_at === null
+                                            ? null
+                                            : (m as any).dwell_arrived_at,
                             };
                         }
                         return m;
@@ -1425,7 +1723,7 @@ export default function FamilyTrackerScreen() {
                 // Urgent tactile vibration sequence
                 try {
                     Vibration.vibrate([0, 500, 200, 500, 200, 500]);
-                } catch {}
+                } catch { }
 
                 const matchedSender = familyLocations.find(
                     (m) => m.member_user_id === payload.from_user_id || m.id === payload.from_user_id
@@ -1598,8 +1896,28 @@ export default function FamilyTrackerScreen() {
                 latitude: coords.lat, longitude: coords.lng, latitudeDelta: 0.02, longitudeDelta: 0.02,
             });
 
+            // Evaluate own place arrival BEFORE initial tracker sync so dwell_arrived_at is preserved
+            if (user?.id) {
+                await evaluateOwnActivityAndNotify({
+                    userId: user.id,
+                    senderName: userProfile?.name || user?.user_metadata?.name,
+                    lat: coords.lat,
+                    lng: coords.lng,
+                    speedMs: curSpeed,
+                    accuracyM: curAcc,
+                }).catch(() => { });
+                const ownState = await getOwnActiveDwellState(user.id).catch(() => null);
+                if (ownState?.arrivedAtMs) {
+                    setOwnServerDwell((prev) =>
+                        prev && prev.placeId === ownState.placeId && prev.arrivedAtMs <= ownState.arrivedAtMs
+                            ? prev
+                            : { placeId: ownState.placeId, arrivedAtMs: ownState.arrivedAtMs }
+                    );
+                }
+            }
+
             // Sync or buffer coordinates
-            syncLocationToSupabaseAndFamily(
+            await syncLocationToSupabaseAndFamily(
                 coords,
                 curSpeed,
                 curAcc,
@@ -1607,7 +1925,8 @@ export default function FamilyTrackerScreen() {
                 userHeadingRef.current,
                 userChargingRef.current,
                 userLowPowerRef.current,
-                true
+                true,
+                'initial_fix'
             );
         } catch (posErr) {
             console.warn('[Location] Initial position query offline or waiting for satellite lock:', posErr);
@@ -1631,14 +1950,22 @@ export default function FamilyTrackerScreen() {
         // Continuous real-time tracking (satellite GPS - every 2 seconds even when stationary or micro-moving)
         const subscription = await Location.watchPositionAsync(
             {
-                accuracy: Location.Accuracy.Highest, // True satellite GNSS / GPS!
-                distanceInterval: 0, // Fire updates even during small shifts or stationary battery/heading updates
-                timeInterval: 2000, // Real-time 2-second location ticks
+                accuracy: Location.Accuracy.High,
+                distanceInterval: 3, // Ignore sub-3m stationary jitter at the OS level
+                timeInterval: 3000,
             },
             async (newLocation) => {
-                const newCoords = { lat: newLocation.coords.latitude, lng: newLocation.coords.longitude };
-                const curAcc = Math.round(newLocation.coords.accuracy ?? 5);
-                const curSpeed = Math.max(0, newLocation.coords.speed ?? 0);
+                const motion = smartMotionEngine.ingestLocation({
+                    lat: newLocation.coords.latitude,
+                    lng: newLocation.coords.longitude,
+                    accuracy: newLocation.coords.accuracy ?? 8,
+                    speedMs: newLocation.coords.speed,
+                    timestampMs: newLocation.timestamp || Date.now(),
+                });
+
+                const newCoords = { lat: motion.coordinate.lat, lng: motion.coordinate.lng };
+                const curAcc = motion.coordinate.accuracy;
+                const curSpeed = motion.coordinate.speedMs;
 
                 if (newLocation.coords.heading != null && newLocation.coords.heading >= 0) {
                     const rounded = Math.round(newLocation.coords.heading);
@@ -1679,8 +2006,28 @@ export default function FamilyTrackerScreen() {
                     }
                 } catch { }
 
+                // Detect place arrival/departure (Home, School, Work, etc.) & walking/transportation transitions BEFORE syncing to tracker
+                if (user?.id) {
+                    await evaluateOwnActivityAndNotify({
+                        userId: user.id,
+                        senderName: userProfile?.name || user?.user_metadata?.name,
+                        lat: newCoords.lat,
+                        lng: newCoords.lng,
+                        speedMs: curSpeed,
+                        accuracyM: curAcc,
+                    }).catch(() => { });
+                    const ownState = await getOwnActiveDwellState(user.id).catch(() => null);
+                    if (ownState?.arrivedAtMs) {
+                        setOwnServerDwell((prev) =>
+                            prev && prev.placeId === ownState.placeId && prev.arrivedAtMs <= ownState.arrivedAtMs
+                                ? prev
+                                : { placeId: ownState.placeId, arrivedAtMs: ownState.arrivedAtMs }
+                        );
+                    }
+                }
+
                 // Automatically sync coordinates, heading, and battery health to Supabase and live family circle
-                syncLocationToSupabaseAndFamily(
+                await syncLocationToSupabaseAndFamily(
                     newCoords,
                     curSpeed,
                     curAcc,
@@ -1689,18 +2036,6 @@ export default function FamilyTrackerScreen() {
                     curCharging,
                     curLowPower
                 );
-
-                // Detect place arrival/departure (Home, School, Work, etc.) & walking/transportation transitions
-                if (user?.id) {
-                    evaluateOwnActivityAndNotify({
-                        userId: user.id,
-                        senderName: userProfile?.name || user?.user_metadata?.name,
-                        lat: newCoords.lat,
-                        lng: newCoords.lng,
-                        speedMs: curSpeed,
-                        accuracyM: curAcc,
-                    }).catch(() => {});
-                }
 
                 // If in-map turn-by-turn navigation is active, track live route progression
                 setNavigationRoute((currentRoute) => {
@@ -1792,11 +2127,11 @@ export default function FamilyTrackerScreen() {
                 const parsed = JSON.parse(cachedStr);
                 if (Array.isArray(parsed)) cachedMembers = parsed;
             }
-        } catch {}
+        } catch { }
 
         try {
             const net = await NetInfo.fetch().catch(() => null);
-            const currentlyOnline = net ? Boolean(net.isConnected && net.isInternetReachable !== false) : isLocalOnlineRef.current;
+            const currentlyOnline = net ? Boolean(net.isConnected) : isLocalOnlineRef.current;
             isLocalOnlineRef.current = currentlyOnline;
             if (!currentlyOnline) {
                 setFamilyLocations((prev) => (prev.length > 0 ? prev : cachedMembers));
@@ -1861,9 +2196,84 @@ export default function FamilyTrackerScreen() {
                 .map((m: any) => m.member_user_id)
                 .filter((id: any) => Boolean(id) && id !== user.id);
 
+            const allTrackedUserIds = Array.from(new Set([user.id, ...memberUserIds]));
+
+            // Query latest location_history & place_events for ALL tracked users (including self!) even if circle has 0 peers
+            const historyMap: { [userId: string]: any } = {};
+            const nextHistoryRowsByUser: Record<string, any[]> = {};
+            try {
+                const { data: histData } = await supabase
+                    .from('location_history')
+                    .select('user_id, lat, lng, battery, accuracy, speed, captured_at')
+                    .in('user_id', allTrackedUserIds)
+                    .order('captured_at', { ascending: false })
+                    .limit(allTrackedUserIds.length * 80);
+
+                if (histData) {
+                    for (const h of histData as any[]) {
+                        if (!nextHistoryRowsByUser[h.user_id]) nextHistoryRowsByUser[h.user_id] = [];
+                        nextHistoryRowsByUser[h.user_id].push(h);
+                        if (!historyMap[h.user_id]) {
+                            historyMap[h.user_id] = h;
+                        }
+                    }
+                    setHistoryRowsByUser(nextHistoryRowsByUser);
+                }
+            } catch (hErr) {
+                // Non-blocking
+            }
+
+            const activePlaceEventByUser: Record<
+                string,
+                { place_id: string; place_label: string; place_category: string; arrived_at: string }
+            > = {};
+            try {
+                const { data: eventRows } = await supabase
+                    .from('place_events')
+                    .select('user_id, place_id, place_label, place_category, event_type, occurred_at')
+                    .in('user_id', allTrackedUserIds)
+                    .order('occurred_at', { ascending: false })
+                    .limit(allTrackedUserIds.length * 10);
+
+                if (eventRows) {
+                    const seenUser = new Set<string>();
+                    for (const ev of eventRows as any[]) {
+                        if (seenUser.has(ev.user_id)) continue;
+                        seenUser.add(ev.user_id);
+                        if (ev.event_type === 'arrived') {
+                            activePlaceEventByUser[ev.user_id] = {
+                                place_id: ev.place_id,
+                                place_label: ev.place_label,
+                                place_category: ev.place_category,
+                                arrived_at: ev.occurred_at,
+                            };
+                        }
+                    }
+                }
+            } catch { }
+
+            const ownEvent = activePlaceEventByUser[user.id];
+            if (ownEvent?.arrived_at) {
+                const ownEvMs = Date.parse(ownEvent.arrived_at);
+                if (Number.isFinite(ownEvMs) && ownEvMs <= Date.now()) {
+                    setOwnServerDwell((prev) =>
+                        prev && prev.placeId === ownEvent.place_id && prev.arrivedAtMs <= ownEvMs
+                            ? prev
+                            : { placeId: ownEvent.place_id, arrivedAtMs: ownEvMs }
+                    );
+                    restoreOwnDwellFromServer(user.id, {
+                        placeId: ownEvent.place_id,
+                        label: ownEvent.place_label,
+                        category: ownEvent.place_category as any,
+                        arrivedAtIso: ownEvent.arrived_at,
+                    }).catch(() => { });
+                }
+            }
+
             if (memberUserIds.length === 0) {
                 setFamilyLocations([]);
-                AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify([])).catch(() => {});
+                setFamilyLoaded(true);
+                AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify([])).catch(() => { });
                 return;
             }
 
@@ -1871,10 +2281,30 @@ export default function FamilyTrackerScreen() {
             const { data: locs, error: locsError } = await supabase
                 .from('tracker')
                 .select('*')
-                .in('user_id', memberUserIds);
+                .in('user_id', allTrackedUserIds);
 
             if (locsError) {
                 console.warn('[FamilyTracker] Fetch tracker error (preserving cached coordinates):', locsError);
+            }
+
+            const ownTrackerLoc = locs?.find((l: any) => l.user_id === user.id);
+            if (ownTrackerLoc?.dwell_arrived_at) {
+                const ownTrkMs = Date.parse(ownTrackerLoc.dwell_arrived_at);
+                if (Number.isFinite(ownTrkMs) && ownTrkMs <= Date.now()) {
+                    setOwnServerDwell((prev) =>
+                        prev && prev.placeId === (ownTrackerLoc.dwell_place_id ?? null) && prev.arrivedAtMs <= ownTrkMs
+                            ? prev
+                            : { placeId: ownTrackerLoc.dwell_place_id ?? null, arrivedAtMs: ownTrkMs }
+                    );
+                    if (ownTrackerLoc.dwell_place_id) {
+                        restoreOwnDwellFromServer(user.id, {
+                            placeId: ownTrackerLoc.dwell_place_id,
+                            label: ownTrackerLoc.dwell_place_label,
+                            category: ownTrackerLoc.dwell_category,
+                            arrivedAtIso: ownTrackerLoc.dwell_arrived_at,
+                        }).catch(() => { });
+                    }
+                }
             }
 
             // 4. Query users table for fresh live profile name, phone, avatar, lat, lng, updated_at
@@ -1885,28 +2315,7 @@ export default function FamilyTrackerScreen() {
                     .select('id, name, phone, avatar_url, lat, lng, updated_at')
                     .in('id', memberUserIds);
                 if (uData) usersData = uData;
-            } catch {}
-
-            // 5. Query latest location_history for true battery, speed, and accuracy buffer
-            const historyMap: { [userId: string]: any } = {};
-            try {
-                const { data: histData } = await supabase
-                    .from('location_history')
-                    .select('user_id, battery, accuracy, speed, captured_at')
-                    .in('user_id', memberUserIds)
-                    .order('captured_at', { ascending: false })
-                    .limit(memberUserIds.length * 3);
-
-                if (histData) {
-                    histData.forEach((h: any) => {
-                        if (!historyMap[h.user_id]) {
-                            historyMap[h.user_id] = h;
-                        }
-                    });
-                }
-            } catch (hErr) {
-                // Non-blocking
-            }
+            } catch { }
 
             // 6. Merge and normalize telemetry & personal info (preserving cached coordinates if offline/partial failure)
             const merged = allRawMembers.map((m: any) => {
@@ -1938,6 +2347,21 @@ export default function FamilyTrackerScreen() {
                     resolvedUpdatedAt = prevCached.updated_at || resolvedUpdatedAt;
                 }
 
+                const liveBroadcastTs = livePeerTimestampRef.current[m.member_user_id];
+                const candidates = [
+                    loc?.updated_at,
+                    liveUser?.updated_at,
+                    m.updated_at,
+                    prevCached?.updated_at,
+                    liveBroadcastTs,
+                ].filter((ts): ts is string => Boolean(ts) && Number.isFinite(Date.parse(ts)));
+
+                if (candidates.length > 0) {
+                    resolvedUpdatedAt = candidates.reduce((latest, cur) =>
+                        Date.parse(cur) > Date.parse(latest) ? cur : latest
+                    );
+                }
+
                 // Battery normalization (guaranteed 0.0 - 1.0 or null)
                 const rawBattery = loc?.battery ?? hist?.battery ?? m.battery ?? prevCached?.battery ?? null;
                 let resolvedBattery: number | null = null;
@@ -1954,13 +2378,20 @@ export default function FamilyTrackerScreen() {
                 const resolvedIsCharging = hasFreshBroadcast
                     ? livePower.isCharging
                     : typeof loc?.is_charging === 'boolean'
-                    ? loc.is_charging
-                    : Boolean(prevCached?.is_charging ?? false);
+                        ? loc.is_charging
+                        : Boolean(prevCached?.is_charging ?? false);
                 const resolvedLowPower = hasFreshBroadcast
                     ? livePower.lowPowerMode
                     : typeof loc?.low_power_mode === 'boolean'
-                    ? loc.low_power_mode
-                    : Boolean(prevCached?.low_power_mode ?? false);
+                        ? loc.low_power_mode
+                        : Boolean(prevCached?.low_power_mode ?? false);
+
+                const openPlaceEv = activePlaceEventByUser[m.member_user_id];
+                const resolvedDwellArrivedAt =
+                    loc?.dwell_arrived_at ??
+                    openPlaceEv?.arrived_at ??
+                    prevCached?.dwell_arrived_at ??
+                    null;
 
                 return {
                     ...m,
@@ -1977,10 +2408,10 @@ export default function FamilyTrackerScreen() {
                     heading: resolvedHeading,
                     updated_at: resolvedUpdatedAt,
                     relationship: m.relationship || prevCached?.relationship || 'Family',
-                    dwell_place_id: loc?.dwell_place_id ?? prevCached?.dwell_place_id ?? null,
-                    dwell_place_label: loc?.dwell_place_label ?? prevCached?.dwell_place_label ?? null,
-                    dwell_category: loc?.dwell_category ?? prevCached?.dwell_category ?? null,
-                    dwell_arrived_at: loc?.dwell_arrived_at ?? prevCached?.dwell_arrived_at ?? null,
+                    dwell_place_id: loc?.dwell_place_id ?? openPlaceEv?.place_id ?? prevCached?.dwell_place_id ?? null,
+                    dwell_place_label: loc?.dwell_place_label ?? openPlaceEv?.place_label ?? prevCached?.dwell_place_label ?? null,
+                    dwell_category: loc?.dwell_category ?? openPlaceEv?.place_category ?? prevCached?.dwell_category ?? null,
+                    dwell_arrived_at: resolvedDwellArrivedAt,
                 };
             });
 
@@ -2064,14 +2495,25 @@ export default function FamilyTrackerScreen() {
                             is_charging: liveInMemory.is_charging ?? nextItem.is_charging,
                             low_power_mode: liveInMemory.low_power_mode ?? nextItem.low_power_mode,
                             updated_at: liveInMemory.updated_at,
+                            dwell_place_id: nextItem.dwell_place_id ?? (liveInMemory as any).dwell_place_id ?? null,
+                            dwell_place_label: nextItem.dwell_place_label ?? (liveInMemory as any).dwell_place_label ?? null,
+                            dwell_category: nextItem.dwell_category ?? (liveInMemory as any).dwell_category ?? null,
+                            dwell_arrived_at: nextItem.dwell_arrived_at ?? (liveInMemory as any).dwell_arrived_at ?? null,
                         };
                     }
-                    return nextItem;
+                    return {
+                        ...nextItem,
+                        dwell_place_id: nextItem.dwell_place_id ?? (liveInMemory as any).dwell_place_id ?? null,
+                        dwell_place_label: nextItem.dwell_place_label ?? (liveInMemory as any).dwell_place_label ?? null,
+                        dwell_category: nextItem.dwell_category ?? (liveInMemory as any).dwell_category ?? null,
+                        dwell_arrived_at: nextItem.dwell_arrived_at ?? (liveInMemory as any).dwell_arrived_at ?? null,
+                    };
                 })
             );
+            setFamilyLoaded(true);
             setLastFetchTimestamp(nowIso);
             saveLastFetchTimestamp(nowIso);
-            AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(merged)).catch(() => {});
+            AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(merged)).catch(() => { });
 
             if (options?.notifyCatchup && cachedMembers.length > 0) {
                 notifyPeerActivitiesOnReconnect({
@@ -2080,7 +2522,7 @@ export default function FamilyTrackerScreen() {
                     freshMembers: merged,
                     homes: familyHomes,
                     ownPlaces: savedPlaces,
-                }).catch(() => {});
+                }).catch(() => { });
             }
         } catch (err) {
             console.warn('[FamilyTracker] fetchFamilyLocations caught error (offline fallback):', err);
@@ -2093,11 +2535,54 @@ export default function FamilyTrackerScreen() {
                         setFamilyLocations(parsed);
                     }
                 }
+                setFamilyLoaded(true);
                 const lastTime = await getLastFetchTimestamp();
                 if (lastTime) setLastFetchTimestamp(lastTime);
-            } catch {}
+            } catch { }
         }
     };
+
+    const handleReloadMembers = useCallback(async () => {
+        if (!user?.id || reloadingMembers) return;
+        setReloadingMembers(true);
+        try {
+            const power = await getDevicePowerState().catch(() => null);
+            if (power) {
+                setUserBattery(power.level);
+                userBatteryRef.current = power.level;
+                const stable = stabilizeOwnPowerState(
+                    Boolean(power.isCharging),
+                    Boolean(power.lowPowerMode)
+                );
+                if (myLocationRef.current) {
+                    await syncLocationToSupabaseAndFamily(
+                        myLocationRef.current,
+                        userSpeedRef.current,
+                        userAccuracyRef.current,
+                        power.level,
+                        userHeadingRef.current,
+                        stable.isCharging,
+                        stable.lowPowerMode,
+                        true
+                    );
+                }
+            }
+            await Promise.all([
+                fetchFamilyLocations(),
+                refreshFamilyHomes(),
+                refreshSavedPlaces(),
+            ]);
+            setHomeNowTick(Date.now());
+            showToast({
+                message: isLocalOnlineRef.current
+                    ? 'Family statuses & battery levels updated'
+                    : 'Reloaded cached family data (Offline)',
+                type: 'success',
+            });
+        } finally {
+            setReloadingMembers(false);
+        }
+    }, [user?.id, reloadingMembers, stabilizeOwnPowerState, refreshFamilyHomes, refreshSavedPlaces, showToast]);
 
     const focusOnMember = (
         lat?: number | string,
@@ -2236,7 +2721,7 @@ export default function FamilyTrackerScreen() {
                     isCharging: Boolean(m.is_charging),
                     lowPowerMode: Boolean(m.low_power_mode),
                     heading: m.heading != null && !isNaN(m.heading) ? m.heading : null,
-                    isOnline: status.isActive,
+                    isOnline: isMemberActiveNow({ id: m.id, member_user_id: m.member_user_id, updated_at: m.updated_at, lat, lng }),
                     lastUpdated: m.updated_at || new Date().toISOString(),
                     color: isMemberInSOS ? '#DC2626' : assignedColor,
                     phone: m.phone,
@@ -2247,7 +2732,7 @@ export default function FamilyTrackerScreen() {
         });
 
         return list;
-    }, [myLocation, user?.id, userProfile, userAccuracy, userSpeed, userBattery, userIsCharging, userLowPowerMode, userHeading, userRouteHistory, sortedFamilyMembers, isMarkedSafe, activeSOSAlerts]);
+    }, [myLocation, user?.id, userProfile, userAccuracy, userSpeed, userBattery, userIsCharging, userLowPowerMode, userHeading, userRouteHistory, sortedFamilyMembers, isMarkedSafe, activeSOSAlerts, isMemberActiveNow, homeNowTick]);
 
     useEffect(() => {
         if (!user?.id) {
@@ -2255,6 +2740,7 @@ export default function FamilyTrackerScreen() {
             setPlaceDwellMap({});
             return;
         }
+        if (!homesLoaded || !placesLoaded) return;
         const subjects: DwellSubject[] = [];
         if (myLocation) {
             subjects.push({
@@ -2264,6 +2750,7 @@ export default function FamilyTrackerScreen() {
                 longitude: myLocation.lng,
                 accuracy: userAccuracy,
                 isSelf: true,
+                authoritativeArrivedAtMs: ownServerDwell?.arrivedAtMs ?? null,
             });
         }
         for (const m of sortedFamilyMembers) {
@@ -2283,9 +2770,10 @@ export default function FamilyTrackerScreen() {
                 });
             }
         }
+        if (subjects.length === 0) return;
         syncHomeDwellMap(subjects, familyHomes, { homesReady: homesLoaded })
             .then(setHomeDwellMap)
-            .catch(() => {});
+            .catch(() => { });
         syncAllPlaceDwellMap(subjects, familyHomes, savedPlaces, user.id, { homesReady: homesLoaded })
             .then((res) => {
                 setPlaceDwellMap(res.dwellMap);
@@ -2328,12 +2816,13 @@ export default function FamilyTrackerScreen() {
                                 lat: snap.lat,
                                 lng: snap.lng,
                             },
-                        }).catch(() => {});
+                        }).catch(() => { });
                     }
                 }
+                dwellReadyRef.current = true;
             })
-            .catch(() => {});
-    }, [user?.id, myLocation, userAccuracy, sortedFamilyMembers, familyHomes, homesLoaded, savedPlaces]);
+            .catch(() => { });
+    }, [user?.id, myLocation, userAccuracy, sortedFamilyMembers, familyHomes, homesLoaded, savedPlaces, placesLoaded, ownServerDwell]);
 
     // Keep clock interval independent so 2s GPS updates never cancel it
     useEffect(() => {
@@ -2341,11 +2830,230 @@ export default function FamilyTrackerScreen() {
         return () => clearInterval(t);
     }, []);
 
+    const zoneArrivalClockRef = useRef<
+        Record<string, { zoneId: string; arrivedAtMs: number; lat: number; lng: number; baseRadius: number; outsideStrikes: number }>
+    >({});
+
     const enrichedMembers3D: FamilyMember3D[] = React.useMemo(
         () =>
             members3D.map((m) => {
-                const since = homeDwellMap[m.id] ?? null;
-                const placeDwell = placeDwellMap[m.id] ?? null;
+                // Check ALL circle homes (own Home + any family member's Home) and ALL circle places
+                let matchedZone: {
+                    id: string;
+                    label: string;
+                    category: PlaceCategory;
+                    color: string;
+                    latitude: number;
+                    longitude: number;
+                    radiusMeters: number;
+                } | null = null;
+                let bestDist = Infinity;
+
+                const memberTargetUserId = m.memberUserId || m.id;
+                const myFirstName = (userProfile?.name || user?.user_metadata?.name || 'My').trim().split(/\s+/)[0] || 'My';
+
+                for (const h of familyHomes) {
+                    const baseRadius = h.radiusMeters ?? 85;
+                    const radius = baseRadius + Math.min(m.accuracy || 10, 25);
+                    const d = calculateDistanceMeters(m.latitude, m.longitude, h.latitude, h.longitude);
+                    if (d <= radius && d < bestDist) {
+                        bestDist = d;
+                        const isMemberOwnHome = h.userId === memberTargetUserId;
+                        const homeLabel = isMemberOwnHome
+                            ? 'Home'
+                            : h.isSelf
+                                ? `${myFirstName}'s Home`
+                                : h.label && h.label.trim().toLowerCase() !== 'home'
+                                    ? h.label
+                                    : "Member's Home";
+                        matchedZone = {
+                            id: `home:${h.userId}`,
+                            label: homeLabel,
+                            category: 'home',
+                            color: '#4F46E5',
+                            latitude: h.latitude,
+                            longitude: h.longitude,
+                            radiusMeters: baseRadius,
+                        };
+                    }
+                }
+
+                for (const p of savedPlaces) {
+                    const baseRadius = p.radiusMeters ?? 85;
+                    const radius = baseRadius + Math.min(m.accuracy || 10, 25);
+                    const d = calculateDistanceMeters(m.latitude, m.longitude, p.latitude, p.longitude);
+                    if (d <= radius && d < bestDist) {
+                        bestDist = d;
+                        matchedZone = {
+                            id: p.id,
+                            label: p.label,
+                            category: p.category,
+                            color: p.color || getPresetForCategory(p.category).color,
+                            latitude: p.latitude,
+                            longitude: p.longitude,
+                            radiusMeters: baseRadius,
+                        };
+                    }
+                }
+
+                const existingClock = zoneArrivalClockRef.current[m.id];
+
+                // Sticky exit hysteresis: if already locked inside a zone, stay locked until > baseRadius + 45m
+                if (!matchedZone && existingClock) {
+                    const distFromLocked = calculateDistanceMeters(
+                        m.latitude,
+                        m.longitude,
+                        existingClock.lat,
+                        existingClock.lng
+                    );
+                    if (distFromLocked <= existingClock.baseRadius + 45 || existingClock.outsideStrikes < 1) {
+                        existingClock.outsideStrikes = distFromLocked <= existingClock.baseRadius + 45 ? 0 : existingClock.outsideStrikes + 1;
+                        const matchingHome = familyHomes.find((h) => `home:${h.userId}` === existingClock.zoneId);
+                        const matchingPlace = savedPlaces.find((p) => p.id === existingClock.zoneId);
+                        if (matchingHome) {
+                            const isMemberOwnHome = matchingHome.userId === memberTargetUserId;
+                            const homeLabel = isMemberOwnHome
+                                ? 'Home'
+                                : matchingHome.isSelf
+                                    ? `${myFirstName}'s Home`
+                                    : matchingHome.label && matchingHome.label.trim().toLowerCase() !== 'home'
+                                        ? matchingHome.label
+                                        : "Member's Home";
+                            matchedZone = {
+                                id: existingClock.zoneId,
+                                label: homeLabel,
+                                category: 'home',
+                                color: '#4F46E5',
+                                latitude: matchingHome.latitude,
+                                longitude: matchingHome.longitude,
+                                radiusMeters: existingClock.baseRadius,
+                            };
+                        } else if (matchingPlace) {
+                            matchedZone = {
+                                id: existingClock.zoneId,
+                                label: matchingPlace.label,
+                                category: matchingPlace.category,
+                                color: matchingPlace.color || getPresetForCategory(matchingPlace.category).color,
+                                latitude: matchingPlace.latitude,
+                                longitude: matchingPlace.longitude,
+                                radiusMeters: existingClock.baseRadius,
+                            };
+                        }
+                    }
+                }
+
+                const rawMember = sortedFamilyMembers.find(
+                    (fm) => fm.id === m.id || (m.memberUserId && fm.member_user_id === m.memberUserId)
+                );
+
+                // If the member's tracker row reports an active dwell place (e.g. in hysteresis margin or unsynced custom place), honor it
+                if (!matchedZone && (rawMember as any)?.dwell_place_id && (rawMember as any)?.dwell_place_label && (rawMember as any)?.dwell_arrived_at) {
+                    const srvCategory = ((rawMember as any).dwell_category as PlaceCategory) || 'other';
+                    matchedZone = {
+                        id: String((rawMember as any).dwell_place_id),
+                        label: String((rawMember as any).dwell_place_label),
+                        category: srvCategory,
+                        color: getPresetForCategory(srvCategory).color,
+                        latitude: m.latitude,
+                        longitude: m.longitude,
+                        radiusMeters: 85,
+                    };
+                }
+
+                const isOwnHomeZone = matchedZone?.id === `home:${memberTargetUserId}`;
+                const serverDwellPlaceId = (rawMember as any)?.dwell_place_id ?? null;
+                const serverDwellLabel = ((rawMember as any)?.dwell_place_label || '').trim().toLowerCase();
+                const serverDwellCategory = (rawMember as any)?.dwell_category ?? null;
+                const serverPlaceMatches =
+                    !matchedZone ||
+                    !serverDwellPlaceId ||
+                    serverDwellPlaceId === matchedZone.id ||
+                    (Boolean(serverDwellLabel) && serverDwellLabel === matchedZone.label.trim().toLowerCase()) ||
+                    (isOwnHomeZone && serverDwellCategory === 'home');
+                const parsedServerDwellMs = (rawMember as any)?.dwell_arrived_at
+                    ? Date.parse((rawMember as any).dwell_arrived_at)
+                    : NaN;
+                const serverDwellMs =
+                    Number.isFinite(parsedServerDwellMs) && serverPlaceMatches
+                        ? Math.min(parsedServerDwellMs, homeNowTick)
+                        : NaN;
+                const ownDwellMs =
+                    m.id === user?.id &&
+                        ownServerDwell?.arrivedAtMs &&
+                        (!matchedZone || !ownServerDwell.placeId || ownServerDwell.placeId === matchedZone.id)
+                        ? Math.min(ownServerDwell.arrivedAtMs, homeNowTick)
+                        : null;
+                const historyArrivedMs = matchedZone
+                    ? computeArrivedAtFromHistory(
+                        historyRowsByUser[memberTargetUserId] || [],
+                        matchedZone.latitude,
+                        matchedZone.longitude,
+                        matchedZone.radiusMeters
+                    )
+                    : null;
+
+                const matchingPlaceDwellMs =
+                    placeDwellMap[m.id]?.arrivedAtMs &&
+                        (!matchedZone || placeDwellMap[m.id]?.placeId === matchedZone.id)
+                        ? placeDwellMap[m.id].arrivedAtMs
+                        : null;
+
+                const candidateArrivals = [
+                    isOwnHomeZone ? homeDwellMap[m.id] : null,
+                    matchingPlaceDwellMs,
+                    Number.isFinite(serverDwellMs) ? serverDwellMs : null,
+                    ownDwellMs,
+                    historyArrivedMs,
+                    matchedZone && zoneArrivalClockRef.current[m.id]?.zoneId === matchedZone.id
+                        ? zoneArrivalClockRef.current[m.id]?.arrivedAtMs
+                        : null,
+                ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+
+                let arrivedAtMs: number | null =
+                    candidateArrivals.length > 0 ? Math.min(...candidateArrivals) : null;
+
+                if (matchedZone) {
+                    const cached = zoneArrivalClockRef.current[m.id];
+                    if (arrivedAtMs != null) {
+                        zoneArrivalClockRef.current[m.id] = {
+                            zoneId: matchedZone.id,
+                            arrivedAtMs,
+                            lat: matchedZone.latitude,
+                            lng: matchedZone.longitude,
+                            baseRadius: matchedZone.radiusMeters,
+                            outsideStrikes: 0,
+                        };
+                    } else if (cached && cached.zoneId === matchedZone.id) {
+                        arrivedAtMs = cached.arrivedAtMs;
+                        cached.outsideStrikes = 0;
+                    } else {
+                        arrivedAtMs = homeNowTick;
+                        zoneArrivalClockRef.current[m.id] = {
+                            zoneId: matchedZone.id,
+                            arrivedAtMs,
+                            lat: matchedZone.latitude,
+                            lng: matchedZone.longitude,
+                            baseRadius: matchedZone.radiusMeters,
+                            outsideStrikes: 0,
+                        };
+                    }
+                } else {
+                    delete zoneArrivalClockRef.current[m.id];
+                }
+
+                const isOwnHome = matchedZone?.id === `home:${memberTargetUserId}`;
+                const isHomeZone = isOwnHome;
+                const since = isHomeZone ? arrivedAtMs : homeDwellMap[m.id] ?? null;
+                const effectivePlaceDwell =
+                    matchedZone && !isHomeZone && arrivedAtMs != null
+                        ? {
+                            placeId: matchedZone.id,
+                            label: matchedZone.label,
+                            category: matchedZone.category,
+                            arrivedAtMs,
+                        }
+                        : placeDwellMap[m.id] ?? null;
+
                 const activityKey = m.memberUserId || m.id;
                 const recentActivity = memberActivityMap[activityKey] ?? null;
                 const liveStatus = getMemberLiveActivityStatus({
@@ -2358,24 +3066,34 @@ export default function FamilyTrackerScreen() {
                     updatedAt: m.lastUpdated,
                     speedMs: m.speed,
                     homeSinceMs: since,
-                    placeDwell,
+                    placeDwell: effectivePlaceDwell,
                     recentActivity,
                     nowMs: homeNowTick,
                 });
+
+                const fallbackLabel = matchedZone
+                    ? isHomeZone
+                        ? formatAtHomeDuration(arrivedAtMs ?? homeNowTick, homeNowTick)
+                        : `At ${matchedZone.label}`
+                    : liveStatus.label;
+                const fallbackIcon = matchedZone
+                    ? getPresetForCategory(matchedZone.category).icon
+                    : liveStatus.ioniconName;
+
                 return {
                     ...m,
-                    isAtHome: Boolean(since),
+                    isAtHome: isHomeZone || Boolean(since),
                     atHomeSinceMs: since,
-                    statusKind: liveStatus.kind,
-                    statusLabel: liveStatus.label,
+                    statusKind: matchedZone ? (isHomeZone ? 'at_home' : 'at_place') : liveStatus.kind,
+                    statusLabel: liveStatus.label || fallbackLabel,
                     statusSubLabel: liveStatus.subLabel,
-                    badgeKind: liveStatus.badgeKind,
-                    badgeColor: liveStatus.badgeColor,
-                    statusIcon: liveStatus.ioniconName,
-                    statusArrivedAtMs: liveStatus.arrivedAtMs ?? null,
+                    badgeKind: matchedZone ? (matchedZone.category === 'other' ? 'place' : matchedZone.category) : liveStatus.badgeKind,
+                    badgeColor: matchedZone ? matchedZone.color : liveStatus.badgeColor,
+                    statusIcon: liveStatus.ioniconName || fallbackIcon,
+                    statusArrivedAtMs: arrivedAtMs ?? liveStatus.arrivedAtMs ?? null,
                 };
             }),
-        [members3D, homeDwellMap, placeDwellMap, memberActivityMap, homeNowTick]
+        [members3D, familyHomes, savedPlaces, sortedFamilyMembers, homeDwellMap, placeDwellMap, memberActivityMap, homeNowTick, historyRowsByUser, ownServerDwell]
     );
 
     const selectedMember3D = React.useMemo(() => {
@@ -2476,7 +3194,7 @@ export default function FamilyTrackerScreen() {
                     userProfile?.name || 'Family Circle',
                     myLocation?.lat,
                     myLocation?.lng
-                ).catch(() => {});
+                ).catch(() => { });
             } catch (e) {
                 console.warn('[CheckIn] Send error:', e);
             }
@@ -2485,8 +3203,8 @@ export default function FamilyTrackerScreen() {
         const methodTag = smsResult?.method === 'supabase-api'
             ? ' (via Cloud SMS - 0 load)'
             : smsResult?.method === 'direct-sms'
-            ? ' (via SIM direct SMS)'
-            : '';
+                ? ' (via SIM direct SMS)'
+                : '';
         showToast({
             message: member.phone
                 ? `Safety check & SMS sent to ${member.name}${methodTag}`
@@ -2710,7 +3428,7 @@ export default function FamilyTrackerScreen() {
                     `${userProfile?.name || 'Family Circle'} triggered an emergency loud alarm on your phone! Tap to open alert box.`,
                     'loud_ping',
                     userProfile?.name || 'Family Circle'
-                ).catch(() => {});
+                ).catch(() => { });
             } catch (e) {
                 console.warn('[LoudPing] Error:', e);
             }
@@ -2719,8 +3437,8 @@ export default function FamilyTrackerScreen() {
         const methodTag = smsResult?.method === 'supabase-api'
             ? ' via Cloud SMS (0 cellular load needed)'
             : smsResult?.method === 'direct-sms'
-            ? ' via SIM direct SMS (offline fallback)'
-            : '';
+                ? ' via SIM direct SMS (offline fallback)'
+                : '';
         showAlert({
             title: 'Loud Emergency Ping & SMS Sent',
             message: member.phone
@@ -2818,7 +3536,7 @@ export default function FamilyTrackerScreen() {
                         myLocation?.lat,
                         myLocation?.lng,
                         userBattery
-                    ).catch(() => {});
+                    ).catch(() => { });
                 }
             } catch (e) {
                 console.warn('[FamilyTracker] Broadcast SOS error:', e);
@@ -2851,13 +3569,13 @@ export default function FamilyTrackerScreen() {
             const smsMethodTag = smsResult?.method === 'supabase-api'
                 ? ' (via SMS Gateway Webhook - 0 load needed)'
                 : smsResult?.method === 'direct-sms'
-                ? ' (via SIM direct SMS fallback)'
-                : '';
+                    ? ' (via SIM direct SMS fallback)'
+                    : '';
             const smsRecipientText = smsResult?.recipientNames?.length > 0
                 ? ` and individual SMS distress messages have been sent to ${smsResult.recipientNames.join(', ')}${smsMethodTag}`
                 : smsResult?.error
-                ? ` (${smsResult.error})`
-                : '';
+                    ? ` (${smsResult.error})`
+                    : '';
 
             const localSOSAlert: ActiveSOSDanger = {
                 id: user.id,
@@ -2954,8 +3672,8 @@ export default function FamilyTrackerScreen() {
             message: isSelfCurrentlyInSOS
                 ? '✅ Marked Safe! Danger zone & SOS alert cleared for your family.'
                 : nextState
-                ? 'Reassurance badge posted to your family map.'
-                : 'Safe status updated.',
+                    ? 'Reassurance badge posted to your family map.'
+                    : 'Safe status updated.',
             type: 'success',
         });
     };
@@ -3539,8 +4257,9 @@ export default function FamilyTrackerScreen() {
                             contentContainerStyle={styles.familyList}
                             renderItem={({ item, index }) => {
                                 const isSelected = selectedMemberId === item.id;
-                                const hasLocation = Boolean(item.lat && item.lng);
-                                const status = getTrackingStatus(item.updated_at, hasLocation);
+                                const hasLocation = hasValidCoords(item.lat, item.lng);
+                                const hasLocationOrHeartbeat = hasLocation || Boolean(item.updated_at);
+                                const status = getTrackingStatus(item.updated_at, hasLocationOrHeartbeat);
                                 const rawBattery = item.battery;
                                 const batteryPct = rawBattery != null && rawBattery >= 0
                                     ? Math.round(rawBattery > 1 ? rawBattery : rawBattery * 100)
@@ -3677,10 +4396,22 @@ export default function FamilyTrackerScreen() {
                             </Text>
                         </View>
 
-                        <TouchableOpacity style={[styles.shareBtn, { backgroundColor: isLocalOnline ? Colors.secondary : '#475569' }]} onPress={() => fetchFamilyLocations()}>
-                            <Ionicons name="refresh" size={18} color={Colors.white} />
+                        <TouchableOpacity
+                            style={[styles.shareBtn, { backgroundColor: isLocalOnline ? Colors.secondary : '#475569' }]}
+                            onPress={handleReloadMembers}
+                            disabled={reloadingMembers}
+                        >
+                            {reloadingMembers ? (
+                                <ActivityIndicator size="small" color={Colors.white} />
+                            ) : (
+                                <Ionicons name="refresh" size={18} color={Colors.white} />
+                            )}
                             <Text style={styles.shareBtnText}>
-                                {isLocalOnline ? 'Refresh Family Locations' : 'Reload Cached Data (Offline)'}
+                                {reloadingMembers
+                                    ? 'Reloading Members...'
+                                    : isLocalOnline
+                                        ? 'Reload Family Members'
+                                        : 'Reload Cached Data (Offline)'}
                             </Text>
                         </TouchableOpacity>
                     </>
@@ -3728,6 +4459,20 @@ export default function FamilyTrackerScreen() {
                     >
                         <Ionicons name="add-circle" size={16} color="#FFFFFF" />
                         <Text style={styles.floatingHomeText}>Add</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                        style={styles.floatingReloadChip}
+                        activeOpacity={0.85}
+                        onPress={handleReloadMembers}
+                        disabled={reloadingMembers}
+                    >
+                        {reloadingMembers ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" style={{ transform: [{ scale: 0.72 }] }} />
+                        ) : (
+                            <Ionicons name="refresh" size={15} color="#FFFFFF" />
+                        )}
+                        <Text style={styles.floatingHomeText}>Reload</Text>
                     </TouchableOpacity>
                 </View>
             )}
@@ -3852,7 +4597,7 @@ export default function FamilyTrackerScreen() {
                     onSaved={() => {
                         setShowHomeModal(false);
                         refreshFamilyHomes();
-                        refreshProfile().catch(() => {});
+                        refreshProfile().catch(() => { });
                         showToast({ message: 'Home location saved & shared with family!', type: 'success' });
                     }}
                     onClose={() => setShowHomeModal(false)}
@@ -4563,6 +5308,22 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         gap: 5,
         backgroundColor: '#0D1F4E',
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 999,
+        borderWidth: 1.5,
+        borderColor: 'rgba(255,255,255,0.45)',
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.28,
+        shadowRadius: 6,
+        elevation: 6,
+    },
+    floatingReloadChip: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+        backgroundColor: '#0F766E',
         paddingHorizontal: 12,
         paddingVertical: 8,
         borderRadius: 999,

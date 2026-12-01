@@ -259,4 +259,42 @@ alter table public.tracker
   add column if not exists is_charging boolean not null default false,
   add column if not exists low_power_mode boolean not null default false;
 
+-- ==================== LOCATION UPDATE RESEARCH LOGS ====================
+-- Captures start_timestamp and end_timestamp on every location update interval for research analysis
+create table if not exists public.location_update_logs (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  source text not null,
+  start_timestamp timestamptz not null,
+  end_timestamp timestamptz not null,
+  processing_ms integer not null default 0,
+  prev_updated_at timestamptz,
+  new_updated_at timestamptz not null,
+  interval_elapsed_ms integer,
+  prev_lat double precision,
+  prev_lng double precision,
+  lat double precision not null,
+  lng double precision not null,
+  distance_moved_m double precision,
+  accuracy double precision,
+  speed double precision,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_location_update_logs_user_end
+  on public.location_update_logs (user_id, end_timestamp desc);
+
+alter table public.location_update_logs enable row level security;
+
+drop policy if exists "Users can insert own location update logs" on public.location_update_logs;
+create policy "Users can insert own location update logs"
+  on public.location_update_logs for insert to authenticated
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Authenticated users can read location update logs" on public.location_update_logs;
+create policy "Authenticated users can read location update logs"
+  on public.location_update_logs for select to authenticated
+  using (auth.uid() = user_id);
+
+
 

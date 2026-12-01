@@ -11,7 +11,10 @@ const STORAGE_PEER_HOMES_PREFIX = '@abucay_peer_homes_v1_';
 const STORAGE_HOME_DWELL_KEY = '@abucay_home_dwell_v1';
 
 let dwellSyncQueue: Promise<Record<string, number>> = Promise.resolve({});
-const outsideStreakMap: Record<string, number> = {};
+const outsideTrackerMap: Record<string, { count: number; firstOutsideMs: number }> = {};
+
+const HOME_LEAVE_CONFIRM_SAMPLES = 5;
+const HOME_LEAVE_MIN_DURATION_MS = 25_000;
 
 export const AT_HOME_RADIUS_METERS = 85;
 const LEFT_HOME_HYSTERESIS_METERS = 125;
@@ -557,12 +560,12 @@ export function syncHomeDwellMap(
       if (raw) stored = JSON.parse(raw) || {};
     } catch {}
 
-    // Never wipe persisted dwell timers before all family homes finish loading
-    if (options?.homesReady === false) {
+    // Never wipe persisted dwell timers before all family homes finish loading or when subjects are empty
+    if (options?.homesReady === false || subjects.length === 0) {
       const preserved: Record<string, number> = {};
-      for (const s of subjects) {
-        if (stored[s.key]?.arrivedAtMs) {
-          preserved[s.key] = stored[s.key].arrivedAtMs;
+      for (const [k, entry] of Object.entries(stored)) {
+        if (entry?.arrivedAtMs) {
+          preserved[k] = entry.arrivedAtMs;
         }
       }
       return preserved;
@@ -577,11 +580,9 @@ export function syncHomeDwellMap(
 
       const matchedHome = homes.find((h) => (s.isSelf ? h.isSelf : h.userId === s.userId));
       if (!matchedHome || !isValidLatLng(matchedHome.latitude, matchedHome.longitude)) {
-        // Keep existing entry if homes list is empty; only clear when homes are confirmed loaded
-        if (homes.length > 0 && stored[s.key]) {
-          delete stored[s.key];
-          delete outsideStreakMap[s.key];
-          dirty = true;
+        // Keep existing dwell entry if peer's home hasn't resolved yet
+        if (stored[s.key]?.arrivedAtMs) {
+          result[s.key] = stored[s.key].arrivedAtMs;
         }
         continue;
       }
@@ -604,57 +605,76 @@ export function syncHomeDwellMap(
         ) <= 50;
 
       const homeRadius = normalizeZoneRadius(matchedHome.radiusMeters, AT_HOME_RADIUS_METERS);
-      const leaveRadius = Math.max(LEFT_HOME_HYSTERESIS_METERS, homeRadius + 45);
+      const accBufferM =
+        typeof s.accuracy === 'number' && Number.isFinite(s.accuracy) && s.accuracy > 0
+          ? Math.min(s.accuracy, 25)
+          : 10;
+      const leaveRadius = Math.max(LEFT_HOME_HYSTERESIS_METERS, homeRadius + 55);
 
-      if (dist <= homeRadius || (sameHome && dist <= leaveRadius)) {
-        outsideStreakMap[s.key] = 0;
-        const validAuthArrival =
-          typeof s.authoritativeArrivedAtMs === 'number' &&
-          Number.isFinite(s.authoritativeArrivedAtMs) &&
-          s.authoritativeArrivedAtMs <= now &&
-          now - s.authoritativeArrivedAtMs <= 48 * 3600_000
-            ? s.authoritativeArrivedAtMs
-            : null;
+      const validAuthArrival =
+        typeof s.authoritativeArrivedAtMs === 'number' &&
+        Number.isFinite(s.authoritativeArrivedAtMs) &&
+        s.authoritativeArrivedAtMs <= now + 5 * 60_000 &&
+        now - s.authoritativeArrivedAtMs <= 48 * 3600_000
+          ? Math.min(s.authoritativeArrivedAtMs, now)
+          : null;
 
+      if (dist <= homeRadius + accBufferM || (sameHome && dist <= leaveRadius)) {
+        delete outsideTrackerMap[s.key];
         if (sameHome && existing) {
-          // If peer reconnected and reported an earlier real arrival time, adopt it
-          if (validAuthArrival && validAuthArrival < existing.arrivedAtMs) {
-            stored[s.key] = { ...existing, arrivedAtMs: validAuthArrival };
-            result[s.key] = validAuthArrival;
+          const earliest = Math.min(existing.arrivedAtMs, validAuthArrival ?? Infinity);
+          if (earliest < existing.arrivedAtMs) {
+            stored[s.key] = { ...existing, arrivedAtMs: earliest };
             dirty = true;
-          } else {
-            result[s.key] = existing.arrivedAtMs;
           }
+          result[s.key] = earliest;
         } else {
           const parsedUpdated = s.lastUpdated ? Date.parse(s.lastUpdated) : NaN;
-          const seededAt =
-            validAuthArrival ??
-            (Number.isFinite(parsedUpdated) && parsedUpdated <= now && now - parsedUpdated <= 24 * 3600_000
+          const fallbackMs =
+            Number.isFinite(parsedUpdated) && parsedUpdated <= now && now - parsedUpdated <= 24 * 3600_000
               ? parsedUpdated
-              : now);
+              : now;
+          let seededAt = validAuthArrival;
+          if (!seededAt) {
+            const { resolveHistoricalArrivalMs } = require('./ActivityTelemetryService');
+            seededAt = await resolveHistoricalArrivalMs({
+              userId: s.userId,
+              zoneLat: matchedHome.latitude,
+              zoneLng: matchedHome.longitude,
+              leaveRadiusMeters: leaveRadius,
+              fallbackMs,
+              placeId: `home:${matchedHome.userId}`,
+            });
+          }
           stored[s.key] = {
-            arrivedAtMs: seededAt,
+            arrivedAtMs: seededAt ?? fallbackMs,
             homeLat: matchedHome.latitude,
             homeLng: matchedHome.longitude,
           };
-          result[s.key] = seededAt;
+          result[s.key] = seededAt ?? fallbackMs;
           dirty = true;
         }
       } else if (existing) {
-        // Ignore coarse cold-start GPS fixes (>55m) and require 2 consecutive outside checks
-        const isCoarseFix = typeof s.accuracy === 'number' && s.accuracy > 55;
-        if (isCoarseFix) {
+        // Ignore indoor/noisy fixes (>35m accuracy) so stationary drift never resets timers
+        const isNoisyFix = typeof s.accuracy === 'number' && s.accuracy > 35;
+        if (isNoisyFix) {
           result[s.key] = existing.arrivedAtMs;
           continue;
         }
 
-        const streak = (outsideStreakMap[s.key] || 0) + 1;
-        outsideStreakMap[s.key] = streak;
-        if (streak < 2) {
+        const tracker = outsideTrackerMap[s.key] || { count: 0, firstOutsideMs: now };
+        tracker.count += 1;
+        outsideTrackerMap[s.key] = tracker;
+
+        const outsideDurationMs = now - tracker.firstOutsideMs;
+        if (
+          tracker.count < HOME_LEAVE_CONFIRM_SAMPLES ||
+          outsideDurationMs < HOME_LEAVE_MIN_DURATION_MS
+        ) {
           result[s.key] = existing.arrivedAtMs;
         } else {
           delete stored[s.key];
-          delete outsideStreakMap[s.key];
+          delete outsideTrackerMap[s.key];
           dirty = true;
         }
       }
@@ -669,4 +689,68 @@ export function syncHomeDwellMap(
 
   dwellSyncQueue = dwellSyncQueue.then(run, run);
   return dwellSyncQueue;
+}
+
+/**
+ * Returns ALL homes belonging to this user AND every family circle member,
+ * loading from cache first then refreshing from Supabase in the background.
+ * Safe to call from background tasks and headless task managers.
+ */
+export async function getAllCircleHomes(currentUserId: string): Promise<UserHome[]> {
+  if (!currentUserId) return [];
+  const results: UserHome[] = [];
+
+  const own = await getSavedUserHome(currentUserId).catch(() => null);
+  if (own && isValidLatLng(own.latitude, own.longitude)) {
+    results.push(own);
+  }
+
+  const peerMap = await getCachedPeerHomes(currentUserId);
+  for (const h of Object.values(peerMap)) {
+    if (h && isValidLatLng(h.latitude, h.longitude) && !results.some((r) => r.userId === h.userId)) {
+      results.push(h);
+    }
+  }
+
+  // Refresh from Supabase in case a peer added/updated their Home while this app was closed
+  try {
+    const { data: links } = await supabase
+      .from('family_members')
+      .select('user_id, member_user_id')
+      .or(`user_id.eq.${currentUserId},member_user_id.eq.${currentUserId}`);
+
+    const peerIds = Array.from(
+      new Set(
+        (links || [])
+          .flatMap((r: any) => [r.user_id, r.member_user_id])
+          .filter((id: any): id is string => Boolean(id && id !== currentUserId))
+      )
+    );
+
+    if (peerIds.length > 0) {
+      const { data: usersRows } = await supabase
+        .from('users')
+        .select('id, name, home_lat, home_lng, home_address, home_label, home_updated_at')
+        .in('id', peerIds);
+
+      for (const row of usersRows || []) {
+        if (!isValidLatLng(row?.home_lat, row?.home_lng)) continue;
+        const peerHome: UserHome = {
+          userId: row.id,
+          ownerName: row.name || 'Family Member',
+          latitude: Number(row.home_lat),
+          longitude: Number(row.home_lng),
+          address: row.home_address || 'Home Location',
+          label: formatShortOwnerHomeLabel(row.name || 'Family', false),
+          updatedAt: row.home_updated_at || new Date().toISOString(),
+        };
+        await cachePeerFamilyHome(currentUserId, peerHome);
+        const idx = results.findIndex((r) => r.userId === peerHome.userId);
+        if (idx >= 0) results[idx] = peerHome;
+        else results.push(peerHome);
+      }
+    }
+  } catch {}
+
+  return results;
 }

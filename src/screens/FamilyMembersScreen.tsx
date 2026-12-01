@@ -14,6 +14,7 @@ import NetInfo from '@react-native-community/netinfo';
 import { Colors, Spacing, BorderRadius } from '../constants/theme';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { useFamily, sanitizePhoneNumber, resolveRemoteAvatarUri } from '../context/FamilyContext';
 import { FamilyMember } from '../types';
 import { getTrackingStatus, formatFromAgo } from '../utils/tracking';
 
@@ -74,43 +75,85 @@ const getRelColor = (rel: string) => {
     return map[rel] ?? '#64748B';
 };
 
+const MemberAvatar: React.FC<{
+    candidates: Array<string | null | undefined>;
+    initials: string;
+    relColor: string;
+    statusColor: string;
+}> = ({ candidates, initials, relColor, statusColor }) => {
+    const validUrls = useMemo(
+        () =>
+            Array.from(
+                new Set(
+                    candidates
+                        .map((c) => resolveRemoteAvatarUri(c))
+                        .filter((u): u is string => Boolean(u))
+                )
+            ),
+        [candidates.join('|')]
+    );
+    const [urlIndex, setUrlIndex] = useState(0);
+
+    useEffect(() => {
+        setUrlIndex(0);
+    }, [validUrls.join('|')]);
+
+    const activeUri = validUrls[urlIndex] ?? null;
+
+    return (
+        <View style={[styles.avatar, { backgroundColor: relColor + '15' }]}>
+            {activeUri ? (
+                <Image
+                    source={{ uri: activeUri }}
+                    style={styles.avatarImg}
+                    resizeMode="cover"
+                    onError={() => setUrlIndex((i) => i + 1)}
+                />
+            ) : (
+                <Text style={[styles.avatarText, { color: relColor }]}>
+                    {initials}
+                </Text>
+            )}
+            <View style={[styles.statusPip, { backgroundColor: statusColor }]} />
+        </View>
+    );
+};
+
 export default function FamilyMembersScreen({ navigation }: any) {
     const { user, userProfile } = useAuth();
     const insets = useSafeAreaInsets();
     const { showAlert, showToast } = useAlert();
-    const [members, setMembers] = useState<FamilyMember[]>([]);
-    const [loading, setLoading] = useState(true);
+    const { members, loading, refreshing, isLocalOnline, refreshMembers, isMemberActiveNow } = useFamily();
     const [selectedCategory, setSelectedCategory] = useState<string>('All');
     const [tick, setTick] = useState(0);
-    const [isLocalOnline, setIsLocalOnline] = useState(true);
     const wasOnlineRef = React.useRef(true);
+
+    const handleManualReload = useCallback(async () => {
+        if (!user?.id || refreshing) return;
+        try {
+            await refreshMembers();
+            setTick((t) => t + 1);
+            showToast({
+                message: isLocalOnline
+                    ? 'Family circle statuses & battery updated'
+                    : 'Reloaded cached family circle (Offline)',
+                type: 'success',
+            });
+        } finally {
+            // refreshing state is managed by FamilyContext
+        }
+    }, [user?.id, refreshing, isLocalOnline, showToast, refreshMembers]);
 
     // Network monitor for offline transitions
     useEffect(() => {
-        NetInfo.fetch().then((state) => {
-            const online = Boolean(state.isConnected && state.isInternetReachable !== false);
-            setIsLocalOnline(online);
-            wasOnlineRef.current = online;
-        });
-
-        const unsubscribe = NetInfo.addEventListener(async (state) => {
-            const currentlyOnline = Boolean(state.isConnected && state.isInternetReachable !== false);
-            setIsLocalOnline(currentlyOnline);
+        const unsubscribe = NetInfo.addEventListener((state) => {
+            const currentlyOnline = state.isConnected !== false;
 
             if (wasOnlineRef.current && !currentlyOnline) {
                 showToast({
                     message: '📡 Network lost. Showing latest cached family circle.',
                     type: 'warning',
                 });
-                try {
-                    const cached = await AsyncStorage.getItem('@abucay_cached_family_members');
-                    if (cached) {
-                        const parsed = JSON.parse(cached);
-                        if (Array.isArray(parsed) && parsed.length > 0) {
-                            setMembers(parsed);
-                        }
-                    }
-                } catch {}
             }
 
             if (!wasOnlineRef.current && currentlyOnline) {
@@ -118,7 +161,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
                     message: '📶 Connection restored. Syncing family members...',
                     type: 'success',
                 });
-                fetchMembers();
+                refreshMembers({ silent: true });
             }
 
             wasOnlineRef.current = currentlyOnline;
@@ -152,118 +195,10 @@ export default function FamilyMembersScreen({ navigation }: any) {
     useFocusEffect(
         useCallback(() => {
             if (user?.id) {
-                fetchMembers();
+                refreshMembers({ silent: true });
             }
-        }, [user?.id])
+        }, [user?.id, refreshMembers])
     );
-
-    useEffect(() => {
-        if (!user?.id) return;
-
-        // Load cached members immediately so offline users see their family circle instantly
-        AsyncStorage.getItem('@abucay_cached_family_members').then((cached) => {
-            if (cached) {
-                try {
-                    const parsed = JSON.parse(cached);
-                    if (Array.isArray(parsed) && parsed.length > 0) {
-                        setMembers(parsed);
-                        setLoading(false);
-                    }
-                } catch {}
-            }
-        });
-
-        fetchMembers();
-
-        // 1. Listen for real-time changes to family members
-        const memberChannel = supabase
-            .channel(`family-changes-${user.id}`)
-            .on('postgres_changes', {
-                event: '*',
-                schema: 'public',
-                table: 'family_members',
-                filter: `user_id=eq.${user.id}`
-            }, () => {
-                fetchMembers();
-            })
-            .subscribe();
-
-        // 2. Listen for users table updates (syncs profile name/phone/avatar changes in realtime)
-        const usersChannel = supabase
-            .channel(`family-users-sync-${user.id}`)
-            .on('postgres_changes', {
-                event: 'UPDATE',
-                schema: 'public',
-                table: 'users',
-            }, () => {
-                fetchMembers();
-            })
-            .subscribe();
-
-        // 3. Listen for tracker table updates
-        const trackerChannel = supabase
-            .channel(`family-tracker-sync-${user.id}`)
-            .on('postgres_changes', {
-                event: '*',
-                schema: 'public',
-                table: 'tracker',
-            }, () => {
-                fetchMembers();
-            })
-            .subscribe();
-
-        // 4. Listen for live peer-to-peer location and profile broadcasts
-        const broadcastChannel = supabase
-            .channel('family-broadcast')
-            .on('broadcast', { event: 'location_update' }, ({ payload }) => {
-                if (!payload || !payload.user_id) return;
-                setMembers((prev) =>
-                    prev.map((m) => {
-                        if (m.member_user_id === payload.user_id) {
-                            return {
-                                ...m,
-                                updated_at: payload.updated_at || new Date().toISOString(),
-                                battery: payload.battery !== undefined ? payload.battery : m.battery,
-                                lat: payload.lat ?? m.lat,
-                                lng: payload.lng ?? m.lng,
-                            };
-                        }
-                        return m;
-                    })
-                );
-            })
-            .on('broadcast', { event: 'profile_updated' }, ({ payload }) => {
-                if (!payload || !payload.user_id) return;
-                setMembers((prev) =>
-                    prev.map((m) => {
-                        if (m.member_user_id === payload.user_id) {
-                            return {
-                                ...m,
-                                name: payload.name ?? m.name,
-                                phone: payload.phone ?? m.phone,
-                                avatar_url: payload.avatar_url !== undefined ? payload.avatar_url : m.avatar_url,
-                            };
-                        }
-                        return m;
-                    })
-                );
-                fetchMembers();
-            })
-            .on('broadcast', { event: 'member_paired' }, ({ payload }) => {
-                if (!payload) return;
-                if (payload.target_user_id === user?.id || payload.paired_by_user_id === user?.id) {
-                    fetchMembers();
-                }
-            })
-            .subscribe();
-
-        return () => {
-            supabase.removeChannel(memberChannel);
-            supabase.removeChannel(usersChannel);
-            supabase.removeChannel(trackerChannel);
-            supabase.removeChannel(broadcastChannel);
-        };
-    }, [user?.id]);
 
     const fetchMembers = async () => {
         if (!user) return;
@@ -397,20 +332,17 @@ export default function FamilyMembersScreen({ navigation }: any) {
                     accuracy: loc?.accuracy ?? hist?.accuracy ?? m.accuracy ?? 5,
                     speed: loc?.speed ?? hist?.speed ?? m.speed ?? 0,
                     battery: resolvedBattery,
+                    is_charging: Boolean(loc?.is_charging ?? (m as any).is_charging ?? false),
+                    low_power_mode: Boolean(loc?.low_power_mode ?? (m as any).low_power_mode ?? false),
                     heading: loc?.heading ?? hist?.heading ?? m.heading ?? null,
                     updated_at: resolvedUpdatedAt,
                     relationship: m.relationship || 'Family',
                 };
             });
 
-            setMembers(resolvedMembers);
-            try {
-                AsyncStorage.setItem('@abucay_cached_family_members', JSON.stringify(resolvedMembers));
-            } catch {}
+            // Context handles state & caching
         } catch (e) {
             console.error('[FamilyMembers] fetchMembers error:', e);
-        } finally {
-            setLoading(false);
         }
     };
 
@@ -464,11 +396,8 @@ export default function FamilyMembersScreen({ navigation }: any) {
 
     // Active count for header status
     const activeCount = useMemo(() => {
-        return members.filter((m) => {
-            const status = getTrackingStatus(m.updated_at, true);
-            return status.isActive;
-        }).length;
-    }, [members, tick]);
+        return members.filter((m) => isMemberActiveNow(m)).length;
+    }, [members, isMemberActiveNow, tick]);
 
     const handleBarcodeScanned = ({ data }: { data: string }) => {
         if (data && data.length === 6) {
@@ -591,7 +520,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
             });
             setModalVisible(false);
             setScannedCode('');
-            fetchMembers();
+            refreshMembers({ silent: true });
         } catch (error: any) {
             showAlert({
                 title: 'Pairing Failed',
@@ -616,7 +545,7 @@ export default function FamilyMembersScreen({ navigation }: any) {
                 type: 'success'
             });
             setEditingMember(null);
-            fetchMembers();
+            refreshMembers({ silent: true });
         } catch (error: any) {
             showAlert({
                 title: 'Update Failed',
@@ -653,14 +582,14 @@ export default function FamilyMembersScreen({ navigation }: any) {
                                 } catch {}
                             }
 
-                            fetchMembers();
+                            refreshMembers({ silent: true });
                         } catch (error: any) {
                             showAlert({
                                 title: 'Error',
                                 message: 'Failed to remove member. They might have already removed you.',
                                 type: 'error'
                             });
-                            fetchMembers();
+                            refreshMembers({ silent: true });
                         }
                     }
                 },
@@ -700,6 +629,18 @@ export default function FamilyMembersScreen({ navigation }: any) {
                     <TouchableOpacity style={[styles.actionPill, styles.actionPillOutline]} onPress={() => openPairing('display')}>
                         <Ionicons name="qr-code" size={17} color={Colors.white} />
                         <Text style={styles.actionPillText}>My Code</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                        style={[styles.actionPill, styles.actionPillOutline]}
+                        onPress={handleManualReload}
+                        disabled={refreshing}
+                    >
+                        {refreshing ? (
+                            <ActivityIndicator size="small" color={Colors.white} style={{ transform: [{ scale: 0.78 }] }} />
+                        ) : (
+                            <Ionicons name="refresh" size={17} color={Colors.white} />
+                        )}
+                        <Text style={styles.actionPillText}>{refreshing ? 'Syncing' : 'Reload'}</Text>
                     </TouchableOpacity>
                 </View>
 
@@ -780,6 +721,9 @@ export default function FamilyMembersScreen({ navigation }: any) {
             ) : (
                 <FlatList
                     data={filteredMembers}
+                    extraData={{ tick, refreshing }}
+                    refreshing={refreshing}
+                    onRefresh={handleManualReload}
                     keyExtractor={(item) => item.id}
                     contentContainerStyle={styles.list}
                     showsVerticalScrollIndicator={false}
@@ -816,28 +760,26 @@ export default function FamilyMembersScreen({ navigation }: any) {
                         </View>
                     }
                     renderItem={({ item }) => {
+                        const isActive = isMemberActiveNow(item);
                         const status = getTrackingStatus(item.updated_at, true);
+                        const statusColor = isActive ? '#22C55E' : status.color;
                         const relColor = getRelColor(item.relationship);
                         const relIcon = RELATIONSHIP_ICONS[item.relationship] || 'person';
                         const initials = (item.name || 'U').charAt(0).toUpperCase();
 
+                        const joinedMember = Array.isArray((item as any).member) ? (item as any).member[0] : item.member;
+                        const displayPhone =
+                            sanitizePhoneNumber(item.phone) || sanitizePhoneNumber(joinedMember?.phone);
+
                         return (
                             <View style={styles.card}>
                                 <View style={styles.cardMain}>
-                                    <View style={[styles.avatar, { backgroundColor: relColor + '15' }]}>
-                                        {item.member?.avatar_url || item.avatar_url ? (
-                                            <Image
-                                                source={{ uri: item.member?.avatar_url || item.avatar_url }}
-                                                style={styles.avatarImg}
-                                            />
-                                        ) : (
-                                            <Text style={[styles.avatarText, { color: relColor }]}>
-                                                {initials}
-                                            </Text>
-                                        )}
-                                        {/* Status indicator pip */}
-                                        <View style={[styles.statusPip, { backgroundColor: status.color }]} />
-                                    </View>
+                                    <MemberAvatar
+                                        candidates={[item.avatar_url, (item as any).avatarUrl, joinedMember?.avatar_url]}
+                                        initials={initials}
+                                        relColor={relColor}
+                                        statusColor={statusColor}
+                                    />
 
                                     <View style={styles.info}>
                                         <View style={styles.nameRow}>
@@ -856,32 +798,53 @@ export default function FamilyMembersScreen({ navigation }: any) {
                                         </View>
 
                                         <Text style={styles.phone} numberOfLines={1}>
-                                            {item.phone || 'No phone number'}
+                                            {displayPhone || 'No phone number'}
                                         </Text>
 
                                         {/* Last Active Time Row (From ... ago) */}
                                         <View style={styles.activeTimeRow}>
-                                            <View style={[styles.activeDot, { backgroundColor: isLocalOnline ? status.color : '#94A3B8' }]} />
+                                            <View style={[styles.activeDot, { backgroundColor: isLocalOnline ? statusColor : '#94A3B8' }]} />
                                             <Text
                                                 style={[
                                                     styles.activeTimeText,
-                                                    { color: isLocalOnline && status.isActive ? '#16A34A' : Colors.textMuted },
+                                                    { color: isLocalOnline && isActive ? '#16A34A' : Colors.textMuted },
                                                 ]}
                                             >
-                                                {!isLocalOnline ? status.fromAgo : status.isActive ? 'Active now' : status.fromAgo}
+                                                {!isLocalOnline ? status.fromAgo : isActive ? 'Active now' : status.fromAgo}
                                             </Text>
 
                                             {item.battery !== null && item.battery !== undefined && (
-                                                <View style={styles.batteryChip}>
+                                                <View
+                                                    style={[
+                                                        styles.batteryChip,
+                                                        (item as any).is_charging && { backgroundColor: '#10B98120' },
+                                                    ]}
+                                                >
                                                     <Ionicons
                                                         name={
-                                                            (item.battery <= 0.2 ? 'battery-dead' :
-                                                             item.battery <= 0.5 ? 'battery-half' : 'battery-full') as any
+                                                            ((item as any).is_charging
+                                                                ? 'flash'
+                                                                : item.battery <= 0.2
+                                                                ? 'battery-dead'
+                                                                : item.battery <= 0.5
+                                                                ? 'battery-half'
+                                                                : 'battery-full') as any
                                                         }
                                                         size={11}
-                                                        color={item.battery <= 0.2 ? Colors.sos : Colors.textMuted}
+                                                        color={
+                                                            (item as any).is_charging
+                                                                ? '#059669'
+                                                                : item.battery <= 0.2
+                                                                ? Colors.sos
+                                                                : Colors.textMuted
+                                                        }
                                                     />
-                                                    <Text style={styles.batteryChipText}>
+                                                    <Text
+                                                        style={[
+                                                            styles.batteryChipText,
+                                                            (item as any).is_charging && { color: '#047857' },
+                                                        ]}
+                                                    >
                                                         {Math.round(item.battery > 1 ? item.battery : item.battery * 100)}%
                                                     </Text>
                                                 </View>
@@ -902,8 +865,18 @@ export default function FamilyMembersScreen({ navigation }: any) {
                                         </TouchableOpacity>
                                     )}
                                     <TouchableOpacity
-                                        style={[styles.miniBtn, { backgroundColor: Colors.hotline + '15' }]}
-                                        onPress={() => Linking.openURL(`tel:${item.phone.replace(/[-\s()]/g, '')}`)}
+                                        style={[styles.miniBtn, { backgroundColor: Colors.hotline + '15', opacity: displayPhone ? 1 : 0.45 }]}
+                                        onPress={() => {
+                                            if (!displayPhone) {
+                                                showAlert({
+                                                    title: 'No Phone Number',
+                                                    message: `${item.name} has not added a valid phone number yet.`,
+                                                    type: 'warning',
+                                                });
+                                                return;
+                                            }
+                                            Linking.openURL(`tel:${displayPhone.replace(/[-\s()]/g, '')}`);
+                                        }}
                                         activeOpacity={0.7}
                                     >
                                         <Ionicons name="call" size={16} color={Colors.hotline} />
@@ -1241,7 +1214,7 @@ const styles = StyleSheet.create({
     },
     cardMain: { flexDirection: 'row', alignItems: 'center', gap: 14 },
     avatar: { width: 56, height: 56, borderRadius: 20, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', position: 'relative' },
-    avatarImg: { width: '100%', height: '100%' },
+    avatarImg: { width: 56, height: 56, borderRadius: 20 },
     avatarText: { fontSize: 24, fontWeight: '900' },
     statusPip: {
         position: 'absolute', bottom: 3, right: 3,
