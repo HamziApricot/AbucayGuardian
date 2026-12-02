@@ -209,6 +209,72 @@ export default function FamilyTrackerScreen() {
         return Number.isFinite(nLat) && Number.isFinite(nLng) && (nLat !== 0 || nLng !== 0);
     };
 
+    const lastAcceptedFixRef = useRef<{ timestampMs: number; accuracy: number }>({
+        timestampMs: 0,
+        accuracy: 999,
+    });
+
+    const ingestFilteredSelfLocation = useCallback(
+        (
+            rawLat: number,
+            rawLng: number,
+            rawAccuracy: number | null | undefined,
+            rawSpeed: number | null | undefined,
+            rawHeading: number | null | undefined,
+            timestampMs: number
+        ) => {
+            const acc = typeof rawAccuracy === 'number' && Number.isFinite(rawAccuracy) ? rawAccuracy : 15;
+
+            // Ignore out-of-order OS cached locations
+            if (timestampMs > 0 && timestampMs < lastAcceptedFixRef.current.timestampMs) {
+                return null;
+            }
+
+            // Reject coarse cell/Wi-Fi jumps (>35m) once we already have a solid lock
+            const hasExistingFix = Boolean(myLocationRef.current);
+            if (hasExistingFix && acc > 35 && lastAcceptedFixRef.current.accuracy <= 25) {
+                return null;
+            }
+
+            const motion = smartMotionEngine.ingestLocation({
+                lat: rawLat,
+                lng: rawLng,
+                accuracy: acc,
+                speedMs: rawSpeed ?? 0,
+                timestampMs: timestampMs || Date.now(),
+            });
+
+            const coords = { lat: motion.coordinate.lat, lng: motion.coordinate.lng };
+            lastAcceptedFixRef.current = {
+                timestampMs: timestampMs || Date.now(),
+                accuracy: motion.coordinate.accuracy,
+            };
+
+            if (rawHeading != null && rawHeading >= 0) {
+                const rounded = Math.round(rawHeading);
+                userHeadingRef.current = rounded;
+                setUserHeading(rounded);
+            }
+
+            myLocationRef.current = coords;
+            userSpeedRef.current = motion.coordinate.speedMs;
+            userAccuracyRef.current = motion.coordinate.accuracy;
+
+            setMyLocation(coords);
+            setUserSpeed(motion.coordinate.speedMs);
+            setUserAccuracy(motion.coordinate.accuracy);
+            setLoading(false);
+            saveLastKnownLocation(coords);
+
+            return {
+                coords,
+                accuracy: motion.coordinate.accuracy,
+                speed: motion.coordinate.speedMs,
+            };
+        },
+        []
+    );
+
     const stabilizeOwnPowerState = useCallback(
         (rawIsCharging: boolean, rawLowPower: boolean) => {
             if (rawIsCharging) {
@@ -931,7 +997,7 @@ export default function FamilyTrackerScreen() {
                     lng: coords.lng,
                     accuracy,
                     speed,
-                }).catch(() => {});
+                }).catch(() => { });
             }
         } catch { }
 
@@ -1492,16 +1558,23 @@ export default function FamilyTrackerScreen() {
             const bgGeo = getBackgroundGeolocation();
             if (bgGeo && typeof bgGeo.onLocation === 'function') {
                 bgLocationSub = bgGeo.onLocation((location: any) => {
-                    const { latitude, longitude, accuracy = 5, speed = 0 } = location.coords;
+                    const { latitude, longitude, accuracy = 10, speed = 0, heading = null } = location.coords;
                     const batteryLevel = location.battery?.level ?? 1;
 
-                    setMyLocation({ lat: latitude, lng: longitude });
-                    setUserSpeed(Math.max(0, speed));
-                    setUserAccuracy(accuracy);
+                    const accepted = ingestFilteredSelfLocation(
+                        latitude,
+                        longitude,
+                        accuracy,
+                        speed,
+                        heading,
+                        location.timestamp ? Date.parse(location.timestamp) : Date.now()
+                    );
+                    if (!accepted) return;
+
                     setUserBattery(Math.abs(batteryLevel));
                     setUserRouteHistory((prev) => [
                         ...prev.slice(-100),
-                        [longitude, latitude],
+                        [accepted.coords.lng, accepted.coords.lat],
                     ]);
                 });
             }
@@ -1548,17 +1621,21 @@ export default function FamilyTrackerScreen() {
                                         : hasFreshBroadcast
                                             ? livePower.lowPowerMode
                                             : m.low_power_mode;
+                                const incomingTs = row.updated_at ? Date.parse(row.updated_at) : 0;
+                                const currentTs = m.updated_at ? Date.parse(m.updated_at) : 0;
+                                const isNewerFix = !currentTs || !incomingTs || incomingTs >= currentTs;
+
                                 return {
                                     ...m,
-                                    lat: row.lat ?? m.lat,
-                                    lng: row.lng ?? m.lng,
-                                    accuracy: row.accuracy ?? m.accuracy,
-                                    speed: row.speed ?? m.speed,
+                                    lat: isNewerFix ? (row.lat ?? m.lat) : m.lat,
+                                    lng: isNewerFix ? (row.lng ?? m.lng) : m.lng,
+                                    accuracy: isNewerFix ? (row.accuracy ?? m.accuracy) : m.accuracy,
+                                    speed: isNewerFix ? (row.speed ?? m.speed) : m.speed,
                                     battery: row.battery !== undefined ? row.battery : m.battery,
                                     is_charging: nextIsCharging,
                                     low_power_mode: nextLowPower,
-                                    heading: computedHeading !== undefined ? computedHeading : m.heading,
-                                    updated_at: row.updated_at || new Date().toISOString(),
+                                    heading: isNewerFix && computedHeading !== undefined ? computedHeading : m.heading,
+                                    updated_at: isNewerFix ? (row.updated_at || new Date().toISOString()) : m.updated_at,
                                     dwell_place_id:
                                         row.dwell_place_id != null
                                             ? row.dwell_place_id
@@ -1955,33 +2032,20 @@ export default function FamilyTrackerScreen() {
                 timeInterval: 3000,
             },
             async (newLocation) => {
-                const motion = smartMotionEngine.ingestLocation({
-                    lat: newLocation.coords.latitude,
-                    lng: newLocation.coords.longitude,
-                    accuracy: newLocation.coords.accuracy ?? 8,
-                    speedMs: newLocation.coords.speed,
-                    timestampMs: newLocation.timestamp || Date.now(),
-                });
+                const accepted = ingestFilteredSelfLocation(
+                    newLocation.coords.latitude,
+                    newLocation.coords.longitude,
+                    newLocation.coords.accuracy,
+                    newLocation.coords.speed,
+                    newLocation.coords.heading,
+                    newLocation.timestamp || Date.now()
+                );
+                if (!accepted) return;
 
-                const newCoords = { lat: motion.coordinate.lat, lng: motion.coordinate.lng };
-                const curAcc = motion.coordinate.accuracy;
-                const curSpeed = motion.coordinate.speedMs;
+                const newCoords = accepted.coords;
+                const curAcc = accepted.accuracy;
+                const curSpeed = accepted.speed;
 
-                if (newLocation.coords.heading != null && newLocation.coords.heading >= 0) {
-                    const rounded = Math.round(newLocation.coords.heading);
-                    userHeadingRef.current = rounded;
-                    setUserHeading(rounded);
-                }
-
-                myLocationRef.current = newCoords;
-                userSpeedRef.current = curSpeed;
-                userAccuracyRef.current = curAcc;
-
-                setMyLocation(newCoords);
-                setLoading(false);
-                saveLastKnownLocation(newCoords);
-                setUserSpeed(curSpeed);
-                setUserAccuracy(curAcc);
                 setUserRouteHistory((prev) => [
                     ...prev.slice(-100),
                     [newCoords.lng, newCoords.lat],
@@ -2327,40 +2391,25 @@ export default function FamilyTrackerScreen() {
                         (m.member_user_id && cm.member_user_id === m.member_user_id) || cm.id === m.id
                 );
 
-                // Pick the freshest timestamp between tracker, users, and prior cache
-                let resolvedLat = loc?.lat ?? liveUser?.lat ?? m.lat ?? prevCached?.lat;
-                let resolvedLng = loc?.lng ?? liveUser?.lng ?? m.lng ?? prevCached?.lng;
-                let resolvedUpdatedAt = loc?.updated_at || liveUser?.updated_at || m.updated_at || prevCached?.updated_at;
+                // Pick the freshest (lat, lng, updated_at) tuple atomically
+                const coordSources = [
+                    hasValidCoords(loc?.lat, loc?.lng)
+                        ? { lat: Number(loc.lat), lng: Number(loc.lng), ts: Date.parse(loc.updated_at || '') || 0 }
+                        : null,
+                    hasValidCoords(liveUser?.lat, liveUser?.lng)
+                        ? { lat: Number(liveUser.lat), lng: Number(liveUser.lng), ts: Date.parse(liveUser.updated_at || '') || 0 }
+                        : null,
+                    hasValidCoords(prevCached?.lat, prevCached?.lng)
+                        ? { lat: Number(prevCached.lat), lng: Number(prevCached.lng), ts: Date.parse(prevCached.updated_at || '') || 0 }
+                        : null,
+                ].filter((s): s is { lat: number; lng: number; ts: number } => Boolean(s));
 
-                if (loc?.updated_at && liveUser?.updated_at) {
-                    const trackerTime = new Date(loc.updated_at).getTime();
-                    const userTime = new Date(liveUser.updated_at).getTime();
-                    if (!isNaN(userTime) && userTime > trackerTime) {
-                        resolvedLat = liveUser.lat ?? resolvedLat;
-                        resolvedLng = liveUser.lng ?? resolvedLng;
-                        resolvedUpdatedAt = liveUser.updated_at;
-                    }
-                }
-                if (prevCached?.lat && prevCached?.lng && (resolvedLat == null || resolvedLng == null)) {
-                    resolvedLat = prevCached.lat;
-                    resolvedLng = prevCached.lng;
-                    resolvedUpdatedAt = prevCached.updated_at || resolvedUpdatedAt;
-                }
-
-                const liveBroadcastTs = livePeerTimestampRef.current[m.member_user_id];
-                const candidates = [
-                    loc?.updated_at,
-                    liveUser?.updated_at,
-                    m.updated_at,
-                    prevCached?.updated_at,
-                    liveBroadcastTs,
-                ].filter((ts): ts is string => Boolean(ts) && Number.isFinite(Date.parse(ts)));
-
-                if (candidates.length > 0) {
-                    resolvedUpdatedAt = candidates.reduce((latest, cur) =>
-                        Date.parse(cur) > Date.parse(latest) ? cur : latest
-                    );
-                }
+                const freshestSource = coordSources.sort((a, b) => b.ts - a.ts)[0];
+                const resolvedLat = freshestSource?.lat ?? m.lat;
+                const resolvedLng = freshestSource?.lng ?? m.lng;
+                const resolvedUpdatedAt = freshestSource?.ts
+                    ? new Date(freshestSource.ts).toISOString()
+                    : (loc?.updated_at || liveUser?.updated_at || m.updated_at || prevCached?.updated_at);
 
                 // Battery normalization (guaranteed 0.0 - 1.0 or null)
                 const rawBattery = loc?.battery ?? hist?.battery ?? m.battery ?? prevCached?.battery ?? null;
@@ -2713,8 +2762,8 @@ export default function FamilyTrackerScreen() {
                     memberUserId: m.member_user_id || null,
                     name: m.name,
                     avatarUrl: m.avatar_url,
-                    latitude: matchedSOS?.lat || lat,
-                    longitude: matchedSOS?.lng || lng,
+                    latitude: lat || matchedSOS?.lat || 0,
+                    longitude: lng || matchedSOS?.lng || 0,
                     accuracy: m.accuracy ?? 5,
                     speed: m.speed ?? 0,
                     batteryLevel: m.battery != null && m.battery > 0 ? (m.battery > 1 ? m.battery / 100 : m.battery) : (matchedSOS?.battery || null),
@@ -3131,6 +3180,52 @@ export default function FamilyTrackerScreen() {
         }
     }, [members3D, navigationRoute?.targetMemberId, myLocation]);
 
+    const resolveBestCoordinatesForSMS = useCallback(async (): Promise<{ lat: number; lng: number } | null> => {
+        // 1. Live in-memory ref (avoids stale React state closures)
+        if (myLocationRef.current && hasValidCoords(myLocationRef.current.lat, myLocationRef.current.lng)) {
+            return myLocationRef.current;
+        }
+
+        // 2. OS hardware last-known position (<50ms, works offline/indoors)
+        try {
+            const osCached = await Location.getLastKnownPositionAsync({ maxAge: 300_000 });
+            if (osCached && hasValidCoords(osCached.coords.latitude, osCached.coords.longitude)) {
+                const coords = { lat: osCached.coords.latitude, lng: osCached.coords.longitude };
+                myLocationRef.current = coords;
+                setMyLocation(coords);
+                saveLastKnownLocation(coords);
+                return coords;
+            }
+        } catch {}
+
+        // 3. Fast Balanced fix with a 2.5s timeout so SMS dispatch is never blocked
+        try {
+            const quickFix = await Promise.race([
+                Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+            ]);
+            if (quickFix && hasValidCoords(quickFix.coords.latitude, quickFix.coords.longitude)) {
+                const coords = { lat: quickFix.coords.latitude, lng: quickFix.coords.longitude };
+                myLocationRef.current = coords;
+                setMyLocation(coords);
+                saveLastKnownLocation(coords);
+                return coords;
+            }
+        } catch {}
+
+        // 4. Persisted AsyncStorage fallback
+        try {
+            const stored = await getLastKnownLocation();
+            if (stored && hasValidCoords(stored.lat, stored.lng)) {
+                myLocationRef.current = stored;
+                setMyLocation(stored);
+                return stored;
+            }
+        } catch {}
+
+        return null;
+    }, []);
+
     const handleCheckIn = async (member: FamilyMember3D) => {
         const isSelf = member.memberUserId === user?.id || member.id === user?.id;
         const targetUserId = member.memberUserId || member.id;
@@ -3144,6 +3239,10 @@ export default function FamilyTrackerScreen() {
             return;
         }
 
+        const resolvedCoords = await resolveBestCoordinatesForSMS();
+        const activeLat = resolvedCoords?.lat;
+        const activeLng = resolvedCoords?.lng;
+
         // 2. Alert member via SMS
         let smsResult: any = null;
         if (member.phone) {
@@ -3153,8 +3252,8 @@ export default function FamilyTrackerScreen() {
                     senderPhone: userProfile?.phone,
                     recipientName: member.name,
                     recipientPhone: member.phone,
-                    lat: myLocation?.lat,
-                    lng: myLocation?.lng,
+                    lat: activeLat,
+                    lng: activeLng,
                 });
             } catch (smsErr) {
                 console.warn('[CheckIn] SMS dispatch error:', smsErr);
@@ -3172,8 +3271,8 @@ export default function FamilyTrackerScreen() {
                         from_name: userProfile?.name || 'Family Circle',
                         from_avatar: userProfile?.avatar_url,
                         from_phone: userProfile?.phone || null,
-                        from_lat: myLocation?.lat,
-                        from_lng: myLocation?.lng,
+                        from_lat: activeLat,
+                        from_lng: activeLng,
                         to_member_id: targetUserId,
                         to_user_id: targetUserId,
                         to_row_id: member.id,
@@ -3192,8 +3291,8 @@ export default function FamilyTrackerScreen() {
                     `${userProfile?.name || 'Family Circle'} asked: Are you safe? Tap immediately to confirm your status.`,
                     'checkin',
                     userProfile?.name || 'Family Circle',
-                    myLocation?.lat,
-                    myLocation?.lng
+                    activeLat,
+                    activeLng
                 ).catch(() => { });
             } catch (e) {
                 console.warn('[CheckIn] Send error:', e);
@@ -3213,14 +3312,15 @@ export default function FamilyTrackerScreen() {
         });
     };
 
-    const handleSendSMSCheckIn = (member: FamilyMember3D) => {
+    const handleSendSMSCheckIn = async (member: FamilyMember3D) => {
+        const resolvedCoords = await resolveBestCoordinatesForSMS();
         sendCheckInSMSToMember({
             senderName: userProfile?.name || 'Family Member',
             senderPhone: userProfile?.phone,
             recipientName: member.name,
             recipientPhone: member.phone || '',
-            lat: myLocation?.lat,
-            lng: myLocation?.lng,
+            lat: resolvedCoords?.lat,
+            lng: resolvedCoords?.lng,
         });
     };
 
@@ -3354,18 +3454,19 @@ export default function FamilyTrackerScreen() {
         Linking.openURL(`tel:${phone}`);
     };
 
-    const handleSendOfflineSMS = (phone: string, name: string) => {
+    const handleSendOfflineSMS = async (phone: string, name: string) => {
         if (!phone) {
             showAlert({ title: 'No Phone Number', message: `No phone number on record for ${name}.`, type: 'warning' });
             return;
         }
+        const resolvedCoords = await resolveBestCoordinatesForSMS();
         sendLoudPingSMSToMember({
             senderName: userProfile?.name || 'Family Member',
             senderPhone: userProfile?.phone,
             recipientName: name,
             recipientPhone: phone,
-            lat: myLocation?.lat,
-            lng: myLocation?.lng,
+            lat: resolvedCoords?.lat,
+            lng: resolvedCoords?.lng,
         });
     };
 
@@ -3382,6 +3483,10 @@ export default function FamilyTrackerScreen() {
             return;
         }
 
+        const resolvedCoords = await resolveBestCoordinatesForSMS();
+        const activeLat = resolvedCoords?.lat;
+        const activeLng = resolvedCoords?.lng;
+
         // 2. Alert member via SMS
         let smsResult: any = null;
         if (member.phone) {
@@ -3391,8 +3496,8 @@ export default function FamilyTrackerScreen() {
                     senderPhone: userProfile?.phone,
                     recipientName: member.name,
                     recipientPhone: member.phone,
-                    lat: myLocation?.lat,
-                    lng: myLocation?.lng,
+                    lat: activeLat,
+                    lng: activeLng,
                 });
             } catch (smsErr) {
                 console.warn('[LoudPing] SMS dispatch error:', smsErr);
@@ -3453,8 +3558,8 @@ export default function FamilyTrackerScreen() {
                         senderPhone: userProfile?.phone,
                         recipientName: member.name,
                         recipientPhone: member.phone || '',
-                        lat: myLocation?.lat,
-                        lng: myLocation?.lng,
+                        lat: activeLat,
+                        lng: activeLng,
                     }),
                 }] : []),
                 { text: 'OK', style: 'cancel' },
@@ -3468,10 +3573,14 @@ export default function FamilyTrackerScreen() {
         Vibration.vibrate([0, 600, 200, 600, 200, 1000]);
 
         try {
+            const resolvedCoords = await resolveBestCoordinatesForSMS();
+            const activeLat = resolvedCoords?.lat;
+            const activeLng = resolvedCoords?.lng;
+
             const event = {
                 user_id: user.id,
-                lat: myLocation?.lat,
-                lng: myLocation?.lng,
+                lat: activeLat,
+                lng: activeLng,
                 triggered_at: new Date().toISOString(),
                 status: 'active',
             };
@@ -3481,18 +3590,18 @@ export default function FamilyTrackerScreen() {
             const activeStatus = await recordOwnActiveSOS(user.id, {
                 source: 'manual',
                 triggeredAt: event.triggered_at,
-                lat: myLocation?.lat,
-                lng: myLocation?.lng,
+                lat: activeLat,
+                lng: activeLng,
             });
             setOwnActiveSOS(activeStatus);
 
             try {
                 const { error } = await supabase.from('sos_events').insert(event);
-                if (myLocation) {
+                if (resolvedCoords) {
                     await supabase.from('tracker').upsert({
                         user_id: user.id,
-                        lat: myLocation.lat,
-                        lng: myLocation.lng,
+                        lat: resolvedCoords.lat,
+                        lng: resolvedCoords.lng,
                         updated_at: new Date().toISOString(),
                     }, { onConflict: 'user_id' });
                 }
@@ -3517,8 +3626,8 @@ export default function FamilyTrackerScreen() {
                         from_name: userProfile?.name || 'Family Member',
                         from_avatar: userProfile?.avatar_url || null,
                         from_phone: userProfile?.phone || null,
-                        lat: myLocation?.lat,
-                        lng: myLocation?.lng,
+                        lat: activeLat,
+                        lng: activeLng,
                         battery: userBattery,
                         target_family_user_ids: targetFamilyUserIds,
                         triggered_at: new Date().toISOString(),
@@ -3533,8 +3642,8 @@ export default function FamilyTrackerScreen() {
                         `${userProfile?.name || 'A family member'} broadcasted an emergency SOS! Tap to open live distress map.`,
                         'sos',
                         userProfile?.name || 'Family Member',
-                        myLocation?.lat,
-                        myLocation?.lng,
+                        activeLat,
+                        activeLng,
                         userBattery
                     ).catch(() => { });
                 }
@@ -3556,8 +3665,8 @@ export default function FamilyTrackerScreen() {
                     senderName: userProfile?.name || 'Family Member',
                     senderPhone: userProfile?.phone,
                     senderId: user.id,
-                    lat: myLocation?.lat,
-                    lng: myLocation?.lng,
+                    lat: activeLat,
+                    lng: activeLng,
                     battery: userBattery,
                     customRecipients: customRecipients.length > 0 ? customRecipients : undefined,
                     customRecipientNames: customRecipientNames.length > 0 ? customRecipientNames : undefined,
@@ -3583,8 +3692,8 @@ export default function FamilyTrackerScreen() {
                 name: userProfile?.name || 'You',
                 phone: userProfile?.phone || null,
                 avatarUrl: userProfile?.avatar_url || null,
-                lat: myLocation?.lat || 0,
-                lng: myLocation?.lng || 0,
+                lat: activeLat || 0,
+                lng: activeLng || 0,
                 battery: userBattery,
                 triggeredAt: new Date().toISOString(),
                 relationship: 'You',
@@ -3594,7 +3703,7 @@ export default function FamilyTrackerScreen() {
 
             showAlert({
                 title: '🚨 SOS & SMS BROADCASTED!',
-                message: `Emergency alert${smsRecipientText} with live GPS coordinates (${myLocation?.lat ? myLocation.lat.toFixed(4) : 'Pending'}, ${myLocation?.lng ? myLocation.lng.toFixed(4) : 'Pending'}) and battery level (${Math.round(userBattery * 100)}%) has been sent to your family circle and emergency responders.`,
+                message: `Emergency alert${smsRecipientText} with live GPS coordinates (${activeLat ? activeLat.toFixed(4) : 'Pending'}, ${activeLng ? activeLng.toFixed(4) : 'Pending'}) and battery level (${Math.round(userBattery * 100)}%) has been sent to your family circle and emergency responders.`,
                 type: 'error',
                 buttons: [
                     {
@@ -3607,8 +3716,8 @@ export default function FamilyTrackerScreen() {
                             senderName: userProfile?.name || 'Family Member',
                             senderPhone: userProfile?.phone,
                             senderId: user.id,
-                            lat: myLocation?.lat,
-                            lng: myLocation?.lng,
+                            lat: activeLat,
+                            lng: activeLng,
                             battery: userBattery,
                         }),
                     }] : []),
